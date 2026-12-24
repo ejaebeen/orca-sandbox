@@ -1,0 +1,45 @@
+services:
+  orca-sandbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ORCA_VERSION: ${ORCA_VERSION:-1.4.319}
+    container_name: orca-sandbox
+    hostname: orca-sandbox
+    restart: unless-stopped
+    shm_size: "2gb"
+    init: true
+    # Hardened container posture: drop all Linux capabilities, block privilege escalation
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Defaults to localhost only; set BIND_HOST to your Mac Studio Tailscale IP in .env to access from Air/phone
+      - "${BIND_HOST:-127.0.0.1}:${NOVNC_PORT:-6080}:6080"
+      # Headless Orca runtime server (pair from native macOS Orca.app / mobile app; 6769 avoids host Orca.app on 6768)
+      - "${BIND_HOST:-127.0.0.1}:${ORCA_SERVE_PORT:-6769}:${ORCA_SERVE_PORT:-6769}"
+    environment:
+      DISPLAY: ":1"
+      SCREEN_RESOLUTION: ${SCREEN_RESOLUTION:-1920x1080x24}
+      VNC_PASSWORD: ${VNC_PASSWORD:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      OLLAMA_DEFAULT_MODEL: ${OLLAMA_DEFAULT_MODEL:-qwen3-coder:30b}
+      AUTOSTART_ORCA: ${AUTOSTART_ORCA:-0}
+      ORCA_SERVE: ${ORCA_SERVE:-1}
+      ORCA_SERVE_PORT: ${ORCA_SERVE_PORT:-6769}
+      ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-${BIND_HOST:-127.0.0.1}}
+      RESEED_AGENT_KIT: ${RESEED_AGENT_KIT:-0}
+      # Optional scoped credentials only (never mount host ~/.ssh or ~/.config)
+      GH_TOKEN: ${GH_TOKEN:-}
+    volumes:
+      # Read-only seed of jl-agent-kit; copied into the container's own ~/github/jl-agent-kit at startup
+      - "${JL_AGENT_KIT_PATH:-../jl-agent-kit}:/seed/jl-agent-kit:ro"
+      # Isolated persistent home inside Docker (wipe cleanly with `docker compose down -v`)
+      - orca_sandbox_home:/home/sandbox
+
+volumes:
+  orca_sandbox_home:
