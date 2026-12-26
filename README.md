@@ -55,6 +55,7 @@ Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of 
 
 ### Security Boundaries for `orca-personal`
 - **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`) and read-only `jl-agent-kit` seed—still zero host `~`, `~/.ssh`, `~/.config`, or `~/.task` mounts.
+- **Dedicated Docker network:** `orca-personal` and `taskchampion-sync` attach exclusively to a separate `personal` bridge network so throwaway `orca-sandbox` containers cannot reach `orca-personal` or `taskchampion-sync`.
 - **No SQLite over VirtioFS:** `orca-personal` and your Mac desktop keep separate local Taskwarrior SQLite databases and sync end-to-end encrypted via the local `taskchampion-sync` container (`127.0.0.1:8080`, or your Tailscale IP via `BIND_HOST`).
 - **Dedicated agent Google account (recommended):** Do not sign into personal Gmail or personal accounts inside Orca's browser. Create a dedicated agent Google account, share your personal Google Calendar to it, and use Gmail filters on your personal inbox to forward only low-risk categories (appointments, travel, deliveries) to the agent account.
 
@@ -65,7 +66,7 @@ Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of 
    uuidgen | tr '[:upper:]' '[:lower:]'   # -> TASKCHAMPION_CLIENT_ID
    openssl rand -hex 32                   # -> TASKCHAMPION_ENCRYPTION_SECRET
    ```
-2. Configure your Mac Studio `~/.taskrc` with the same credentials so desktop and sandbox stay in sync:
+2. Configure your Mac Studio `~/.taskrc` with the same credentials so desktop and sandbox stay in sync *(use `http://<BIND_HOST>:<TASKCHAMPION_PORT>` if you customized `BIND_HOST` or `TASKCHAMPION_PORT`)*:
    ```ini
    sync.server.url=http://127.0.0.1:8080
    sync.server.client_id=<your-TASKCHAMPION_CLIENT_ID>

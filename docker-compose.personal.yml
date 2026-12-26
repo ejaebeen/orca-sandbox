@@ -11,12 +11,17 @@ services:
       - -eu
       - -c
       - |
-        if [ -z "$${CLIENT_ID:-}" ]; then unset CLIENT_ID; fi
+        if [ -z "$${CLIENT_ID:-}" ]; then
+          echo "[taskchampion-sync] Warning: TASKCHAMPION_CLIENT_ID is unset; accepting all client IDs." >&2
+          unset CLIENT_ID
+        fi
         exec /bin/taskchampion-sync-server
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    networks:
+      - personal
     ports:
       # Localhost by default (or Tailscale IP via BIND_HOST) for macOS desktop `task sync`
       - "${BIND_HOST:-127.0.0.1}:${TASKCHAMPION_PORT:-8080}:8080"
@@ -47,6 +52,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    networks:
+      - personal
     extra_hosts:
       - "host.docker.internal:host-gateway"
     ports:
@@ -79,6 +86,10 @@ services:
       - "${JL_WIKI_PATH:-${HOME}/jl-wiki}:/home/sandbox/jl-wiki:rw"
       # Isolated persistent home for orca-personal (separate from throwaway orca-sandbox)
       - orca_personal_home:/home/sandbox
+
+networks:
+  # Isolated from default network so throwaway orca-sandbox cannot reach orca-personal or taskchampion-sync
+  personal:
 
 volumes:
   orca_personal_home:

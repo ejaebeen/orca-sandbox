@@ -32,9 +32,10 @@ if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
 fi
 
 # 4. Configure git safe.directory and default identity when jl-wiki is mounted
-if [[ -d "$HOME/jl-wiki" ]]; then
-  if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "$HOME/jl-wiki"; then
-    git config --global --add safe.directory "$HOME/jl-wiki"
+WIKI_DIR="${JL_WIKI_DIR:-$HOME/jl-wiki}"
+if [[ -d "$WIKI_DIR" ]]; then
+  if ! (git config --global --get-all safe.directory 2>/dev/null || true) | grep -Fx "$WIKI_DIR" >/dev/null; then
+    git config --global --add safe.directory "$WIKI_DIR"
   fi
   if [[ -z "$(git config --global --get user.name 2>/dev/null || true)" ]]; then
     git config --global user.name "${SANDBOX_GIT_USER_NAME:-orca-personal}"
@@ -52,6 +53,7 @@ if command -v task >/dev/null 2>&1; then
     umask 077
     TASKRC="$HOME/.taskrc"
     TMP_TASKRC="$(mktemp "$HOME/.taskrc.tmp.XXXXXX")"
+    trap 'rm -f "$TMP_TASKRC"' EXIT
     if [[ -f "$TASKRC" ]]; then
       awk '
         /^# BEGIN orca-sandbox managed$/ { skip = 1; next }

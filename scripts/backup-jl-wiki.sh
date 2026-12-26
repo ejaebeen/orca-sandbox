@@ -28,11 +28,16 @@ if ! git -C "$SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
 fi
 
 mkdir -p "$BACKUP_DIR"
+BACKUP_DIR="$(cd "$BACKUP_DIR" && pwd)"
 STAMP="$(date -u +%Y%m%d-%H%M%S)"
 BUNDLE_PATH="$BACKUP_DIR/jl-wiki-${STAMP}.bundle"
 
 git -C "$SRC" bundle create "$BUNDLE_PATH" --all >/dev/null
-git -C "$SRC" bundle verify "$BUNDLE_PATH" >/dev/null
+if ! git -C "$SRC" bundle verify "$BUNDLE_PATH" >/dev/null; then
+  rm -f -- "$BUNDLE_PATH"
+  echo "Error: bundle verification failed; removed '$BUNDLE_PATH'" >&2
+  exit 1
+fi
 
 # Prune older bundles beyond KEEP
 old_bundles=()
