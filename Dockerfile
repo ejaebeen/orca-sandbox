@@ -1,4 +1,39 @@
 # syntax=docker/dockerfile:1.7
+FROM ubuntu:24.04 AS taskwarrior-builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG TASKWARRIOR_VERSION=3.6.0
+ARG TASKWARRIOR_SHA256=2873ca80feb03ac202816d69a57f06403bf1c2d7ca082ac9f3aa06ad9f1d7a8a
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    ca-certificates \
+    cmake \
+    curl \
+    git \
+    libsqlite3-dev \
+    libssl-dev \
+    pkg-config \
+    uuid-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+
+WORKDIR /tmp/task-build
+RUN curl -fsSL "https://github.com/GothenburgBitFactory/taskwarrior/releases/download/v${TASKWARRIOR_VERSION}/task-${TASKWARRIOR_VERSION}.tar.gz" \
+       -o task.tar.gz \
+    && echo "${TASKWARRIOR_SHA256}  task.tar.gz" | sha256sum -c - \
+    && tar -xzf task.tar.gz \
+    && cd "task-${TASKWARRIOR_VERSION}" \
+    && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
+    && cmake --build build -j "$(nproc)" \
+    && DESTDIR=/opt/taskwarrior cmake --install build \
+    && /opt/taskwarrior/usr/local/bin/task --version
+
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -20,6 +55,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     nodejs \
     npm \
+    libsqlite3-0 \
     supervisor \
     xvfb \
     x11-utils \
@@ -100,6 +136,11 @@ RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' > /etc/profi
 
 # Install uv system-wide so it persists regardless of /home/sandbox volume state
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+
+# Install compiled Taskwarrior 3.x binary and rc themes matching macOS TaskChampion SQLite format
+COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/bin/task /usr/local/bin/task
+COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/share/doc/task/rc /usr/local/share/doc/task/rc
+RUN /usr/local/bin/task --version
 
 # Copy container runtime scripts and supervisor config into /opt/sandbox (outside /home/sandbox volume)
 RUN mkdir -p /opt/sandbox

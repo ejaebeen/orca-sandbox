@@ -1,0 +1,96 @@
+services:
+  taskchampion-sync:
+    image: ghcr.io/gothenburgbitfactory/taskchampion-sync-server:${TASKCHAMPION_SERVER_VERSION:-latest}
+    container_name: orca-taskchampion-sync
+    hostname: taskchampion-sync
+    restart: unless-stopped
+    # Run directly as the unprivileged taskchampion user so cap_drop: [ALL] works without su-exec/chown
+    user: "1092:100"
+    entrypoint:
+      - /bin/sh
+      - -eu
+      - -c
+      - |
+        if [ -z "$${CLIENT_ID:-}" ]; then
+          echo "[taskchampion-sync] Warning: TASKCHAMPION_CLIENT_ID is unset; accepting all client IDs." >&2
+          unset CLIENT_ID
+        fi
+        exec /bin/taskchampion-sync-server
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - personal
+    ports:
+      # Localhost by default (or Tailscale IP via BIND_HOST) for macOS desktop `task sync`
+      - "${BIND_HOST:-127.0.0.1}:${TASKCHAMPION_PORT:-8080}:8080"
+    environment:
+      LISTEN: "0.0.0.0:8080"
+      DATA_DIR: /var/lib/taskchampion-sync-server
+      CLIENT_ID: ${TASKCHAMPION_CLIENT_ID:-}
+      RUST_LOG: ${TASKCHAMPION_LOG_LEVEL:-info}
+    volumes:
+      - orca_taskchampion_data:/var/lib/taskchampion-sync-server
+
+  orca-personal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        ORCA_VERSION: ${ORCA_VERSION:-1.4.319}
+        TASKWARRIOR_VERSION: ${TASKWARRIOR_VERSION:-3.6.0}
+    container_name: orca-personal
+    hostname: orca-personal
+    restart: unless-stopped
+    depends_on:
+      - taskchampion-sync
+    shm_size: "2gb"
+    init: true
+    # Same hardened posture as orca-sandbox: non-root, no caps, no host ~ or ~/.task mount
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - personal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      # Distinct ports from orca-sandbox (6080/6769) so both profiles can run side-by-side
+      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_NOVNC_PORT:-6081}:6080"
+      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_ORCA_SERVE_PORT:-6770}:${PERSONAL_ORCA_SERVE_PORT:-6770}"
+    environment:
+      DISPLAY: ":1"
+      SCREEN_RESOLUTION: ${SCREEN_RESOLUTION:-1920x1080x24}
+      VNC_PASSWORD: ${VNC_PASSWORD:-}
+      NOVNC_PORT: ${PERSONAL_NOVNC_PORT:-6081}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      OLLAMA_DEFAULT_MODEL: ${OLLAMA_DEFAULT_MODEL:-qwen3-coder:30b}
+      AUTOSTART_ORCA: ${AUTOSTART_ORCA:-0}
+      ORCA_SERVE: ${ORCA_SERVE:-1}
+      ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
+      ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-${BIND_HOST:-127.0.0.1}}
+      RESEED_AGENT_KIT: ${RESEED_AGENT_KIT:-0}
+      JL_WIKI_DIR: /home/sandbox/jl-wiki
+      SANDBOX_GIT_USER_NAME: ${SANDBOX_GIT_USER_NAME:-orca-personal}
+      SANDBOX_GIT_USER_EMAIL: ${SANDBOX_GIT_USER_EMAIL:-orca-personal@local}
+      TASKCHAMPION_SYNC_URL: ${TASKCHAMPION_SYNC_URL:-http://taskchampion-sync:8080}
+      TASKCHAMPION_CLIENT_ID: ${TASKCHAMPION_CLIENT_ID:-}
+      TASKCHAMPION_ENCRYPTION_SECRET: ${TASKCHAMPION_ENCRYPTION_SECRET:-}
+      GH_TOKEN: ${PERSONAL_GH_TOKEN:-}
+    volumes:
+      # Read-only seed of jl-agent-kit; copied into the container's own ~/github/jl-agent-kit at startup
+      - "${JL_AGENT_KIT_PATH:-../jl-agent-kit}:/seed/jl-agent-kit:ro"
+      # Scoped read-write mount for local-only jl-wiki (never mount host ~, ~/.ssh, or ~/.task)
+      - "${JL_WIKI_PATH:-${HOME}/jl-wiki}:/home/sandbox/jl-wiki:rw"
+      # Isolated persistent home for orca-personal (separate from throwaway orca-sandbox)
+      - orca_personal_home:/home/sandbox
+
+networks:
+  # Isolated from default network so throwaway orca-sandbox cannot reach orca-personal or taskchampion-sync
+  personal:
+
+volumes:
+  orca_personal_home:
+  orca_taskchampion_data:
