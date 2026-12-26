@@ -31,7 +31,58 @@ if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
   (cd "$HOME/github/jl-agent-kit" && uv run scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
 fi
 
-# 4. Create Orca desktop shortcut and optional autostart entry
+# 4. Configure git safe.directory and default identity when jl-wiki is mounted
+if [[ -d "$HOME/jl-wiki" ]]; then
+  if ! git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "$HOME/jl-wiki"; then
+    git config --global --add safe.directory "$HOME/jl-wiki"
+  fi
+  if [[ -z "$(git config --global --get user.name 2>/dev/null || true)" ]]; then
+    git config --global user.name "${SANDBOX_GIT_USER_NAME:-orca-personal}"
+  fi
+  if [[ -z "$(git config --global --get user.email 2>/dev/null || true)" ]]; then
+    git config --global user.email "${SANDBOX_GIT_USER_EMAIL:-orca-personal@local}"
+  fi
+fi
+
+# 5. Configure Taskwarrior 3.x (~/.taskrc with wiki UDA + optional TaskChampion sync)
+if command -v task >/dev/null 2>&1; then
+  mkdir -p "$HOME/.task"
+  TASK_VER="$(task --version 2>/dev/null || echo 3.6.0)"
+  (
+    umask 077
+    TASKRC="$HOME/.taskrc"
+    TMP_TASKRC="$(mktemp "$HOME/.taskrc.tmp.XXXXXX")"
+    if [[ -f "$TASKRC" ]]; then
+      awk '
+        /^# BEGIN orca-sandbox managed$/ { skip = 1; next }
+        /^# END orca-sandbox managed$/   { skip = 0; next }
+        !skip { print }
+      ' "$TASKRC" > "$TMP_TASKRC"
+    fi
+    {
+      echo "# BEGIN orca-sandbox managed"
+      echo "data.location=$HOME/.task"
+      echo "news.version=${TASK_VER}"
+      echo "uda.wiki.type=string"
+      echo "uda.wiki.label=Wiki"
+      echo "uda.wiki.default="
+      echo "urgency.uda.wiki.coefficient=0.5"
+      if [[ -n "${TASKCHAMPION_SYNC_URL:-}" && -n "${TASKCHAMPION_CLIENT_ID:-}" && -n "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ]]; then
+        echo "sync.server.url=${TASKCHAMPION_SYNC_URL}"
+        echo "sync.server.client_id=${TASKCHAMPION_CLIENT_ID}"
+        echo "sync.encryption_secret=${TASKCHAMPION_ENCRYPTION_SECRET}"
+      fi
+      echo "# END orca-sandbox managed"
+    } >> "$TMP_TASKRC"
+    chmod 600 "$TMP_TASKRC"
+    mv "$TMP_TASKRC" "$TASKRC"
+  )
+  if [[ -n "${TASKCHAMPION_SYNC_URL:-}" && ( -z "${TASKCHAMPION_CLIENT_ID:-}" || -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ) ]]; then
+    echo "[sandbox] Note: set TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET in .env to enable task sync."
+  fi
+fi
+
+# 6. Create Orca desktop shortcut and optional autostart entry
 cat <<'EOF' > "$HOME/Desktop/Orca.desktop"
 [Desktop Entry]
 Type=Application
@@ -50,7 +101,7 @@ else
   rm -f "$HOME/.config/autostart/Orca.desktop"
 fi
 
-# 5. Prepare x11vnc launcher (localhost-only inside container; optional password)
+# 7. Prepare x11vnc launcher (localhost-only inside container; optional password)
 cat <<'EOF' > "$HOME/.local/bin/start-x11vnc.sh"
 #!/usr/bin/env bash
 set -euo pipefail

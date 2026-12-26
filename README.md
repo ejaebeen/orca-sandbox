@@ -47,6 +47,53 @@ Disposable, unprivileged **Ubuntu ARM64** Docker desktop sandbox for safely test
 - **OpenCode + Ollama:** Pre-configured in `~/.config/opencode/opencode.json` using all models auto-discovered from `http://host.docker.internal:11434/api/tags`. Launch with `opencode` in any terminal or Orca pane.
 - **Antigravity CLI (`agy`):** Pre-installed at `~/.local/bin/agy`. Note that `agy` uses Google's hosted models rather than Ollama; authenticate only if you want cloud models inside the sandbox via `agy login --no-browser`.
 - **`jl-agent-kit`:** Copied into `~/github/jl-agent-kit` and synced automatically via `uv run scripts/sync.py` (wires `AGENTS.md`, skills, dual plugins, and `pr-gate`).
+- **Taskwarrior `3.6.0`:** Compiled from source in the image so it matches macOS Taskwarrior 3.x (TaskChampion SQLite) instead of Ubuntu 24.04's incompatible 2.6.2 package.
+
+## Personal Assistant Profile (`orca-personal`)
+
+Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of personal data, and opt in to `docker-compose.personal.yml` when running your trusted personal assistant (`orca-personal`, port `6770`) with `~/jl-wiki` and local Taskwarrior sync.
+
+### Security Boundaries for `orca-personal`
+- **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`) and read-only `jl-agent-kit` seed—still zero host `~`, `~/.ssh`, `~/.config`, or `~/.task` mounts.
+- **No SQLite over VirtioFS:** `orca-personal` and your Mac desktop keep separate local Taskwarrior SQLite databases and sync end-to-end encrypted via the local `taskchampion-sync` container (`127.0.0.1:8080`, or your Tailscale IP via `BIND_HOST`).
+- **Dedicated agent Google account (recommended):** Do not sign into personal Gmail or personal accounts inside Orca's browser. Create a dedicated agent Google account, share your personal Google Calendar to it, and use Gmail filters on your personal inbox to forward only low-risk categories (appointments, travel, deliveries) to the agent account.
+
+### Setup & Start
+
+1. Generate a TaskChampion client UUID and encryption secret, then add them to `.env`:
+   ```bash
+   uuidgen | tr '[:upper:]' '[:lower:]'   # -> TASKCHAMPION_CLIENT_ID
+   openssl rand -hex 32                   # -> TASKCHAMPION_ENCRYPTION_SECRET
+   ```
+2. Configure your Mac Studio `~/.taskrc` with the same credentials so desktop and sandbox stay in sync:
+   ```ini
+   sync.server.url=http://127.0.0.1:8080
+   sync.server.client_id=<your-TASKCHAMPION_CLIENT_ID>
+   sync.encryption_secret=<your-TASKCHAMPION_ENCRYPTION_SECRET>
+   ```
+3. Build and start `orca-personal` + `taskchampion-sync`:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --build orca-personal taskchampion-sync
+   ```
+4. Grab the `orca-personal` pairing link (port `6770`) and add it as a separate environment in `Orca.app`:
+   ```bash
+   docker exec orca-personal cat /tmp/orca-serve.out.log
+   ```
+5. Verify Taskwarrior sync from both host and container:
+   ```bash
+   task sync
+   docker exec orca-personal bash -lc 'git -C ~/jl-wiki status && task sync'
+   ```
+
+### Backing Up `~/jl-wiki`
+
+Because `~/jl-wiki` is mounted `:rw` into `orca-personal`, periodically snapshot it to a verifiable local Git bundle outside the mount (default: `~/.backups/jl-wiki`, keeping the 14 newest bundles):
+
+```bash
+./scripts/backup-jl-wiki.sh
+```
+
+*(Optional)* Schedule daily backups on macOS via `launchd` (`~/Library/LaunchAgents/local.jl-wiki.backup.plist`) calling `/path/to/orca-sandbox/scripts/backup-jl-wiki.sh`.
 
 ## Useful Commands
 
