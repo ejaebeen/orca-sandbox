@@ -1,0 +1,28 @@
+# Baseline egress allowlist for orca-personal (mounted read-only into egress-proxy)
+# Exact hostnames match only that host; leading-dot entries (.example.com) match subdomains too.
+# Never add broad hosting/paste/code-sharing domains here; use `./scripts/allow-domain.sh temp <domain>` for temporary access.
+
+# --- Telegram Bot API ---
+api.telegram.org
+
+# --- Google OAuth & Identity (shared by agy, Gmail, and Calendar) ---
+accounts.google.com
+oauth2.googleapis.com
+www.googleapis.com
+sts.googleapis.com
+auth.cloud.google
+iamcredentials.googleapis.com
+
+# --- Antigravity CLI (agy) & Gemini APIs ---
+antigravity.google
+antigravity.google.com
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
+aiplatform.googleapis.com
+businessaicode.googleapis.com
+generativelanguage.googleapis.com
+
+# --- Google Gmail & Calendar APIs ---
+gmail.googleapis.com
+calendar-json.googleapis.com

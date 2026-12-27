@@ -2,3 +2,6 @@
 .status/
 .DS_Store
 *.log
+config/allowed-domains.txt
+config/temp-domains.txt
+config/.allowlist.tmp.*

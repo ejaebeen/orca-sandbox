@@ -22,13 +22,20 @@ if [[ -d /seed/jl-agent-kit ]]; then
   fi
 fi
 
+# 1b. Seed pre-warmed Orca orcad-artifacts on fresh volumes so `orca-ide serve` works offline
+if [[ -d /opt/sandbox/orcad-artifacts && ! -d "$HOME/.config/orca/orcad-artifacts" ]]; then
+  echo "[sandbox] Seeding pre-warmed Orca runtime artifacts..."
+  mkdir -p "$HOME/.config/orca"
+  cp -a /opt/sandbox/orcad-artifacts "$HOME/.config/orca/orcad-artifacts"
+fi
+
 # 2. Configure OpenCode Ollama provider (auto-discovers models from host.docker.internal:11434)
 python3 /opt/sandbox/configure-opencode-ollama.py || true
 
 # 3. Sync jl-agent-kit into ~/.agents, OpenCode, agy, and ~/.local/bin/pr-gate
 if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
   echo "[sandbox] Running jl-agent-kit sync.py..."
-  (cd "$HOME/github/jl-agent-kit" && uv run scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+  (cd "$HOME/github/jl-agent-kit" && (uv run --no-dev --offline scripts/sync.py 2>/dev/null || python3 scripts/sync.py)) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
 fi
 
 # 4. Configure git safe.directory and default identity when jl-wiki is mounted
