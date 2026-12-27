@@ -136,16 +136,10 @@ exec "$BIN" "${ARGS[@]}" "$@"
 EOF
 RUN chmod +x /usr/local/bin/orca-sandbox-launch
 
-# Replace default ubuntu user (UID 1000) with unprivileged `sandbox` user (no sudo)
-RUN userdel -r ubuntu 2>/dev/null || true \
-    && useradd -m -u 1000 -s /bin/bash sandbox \
-    && mkdir -p /home/sandbox/workspace /home/sandbox/github /home/sandbox/Desktop /home/sandbox/.local/bin \
-    && chown -R sandbox:sandbox /home/sandbox
-
 # Global PATH for login/interactive shells
 RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' > /etc/profile.d/sandbox-path.sh
 
-# Install uv system-wide so it persists regardless of /home/sandbox volume state
+# Install uv system-wide so it persists regardless of user home volume state
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
 # Install compiled Taskwarrior 3.x binary and rc themes matching macOS TaskChampion SQLite format
@@ -153,36 +147,13 @@ COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/bin/task /usr/local/b
 COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/share/doc/task/rc /usr/local/share/doc/task/rc
 RUN /usr/local/bin/task --version
 
-# Copy container runtime scripts and supervisor config into /opt/sandbox (outside /home/sandbox volume)
-RUN mkdir -p /opt/sandbox
-COPY config/supervisord.conf /opt/sandbox/supervisord.conf
-COPY scripts/entrypoint.sh /opt/sandbox/entrypoint.sh
-COPY scripts/configure-opencode-ollama.py /opt/sandbox/configure-opencode-ollama.py
-RUN chmod +x /opt/sandbox/entrypoint.sh /opt/sandbox/configure-opencode-ollama.py
-
-# Switch to unprivileged user to install opencode and agy
-USER sandbox
-WORKDIR /home/sandbox
-ENV HOME=/home/sandbox
-ENV PATH="/home/sandbox/.local/bin:/home/sandbox/.opencode/bin:${PATH}"
-
-# Install OpenCode CLI
-RUN curl -fsSL https://opencode.ai/install | bash \
-    && if [ -x "$HOME/.opencode/bin/opencode" ]; then ln -sf "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; fi
-
-# Install Antigravity CLI (agy)
-RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
-
-# Ensure bashrc loads user tool paths
-RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> /home/sandbox/.bashrc
-
-# Pre-seed Orca's orcad Node runtime artifacts at build time so `orca-ide serve` starts 100% offline
-# inside egress-locked containers (no runtime Node download needed on fresh volumes).
-USER root
-RUN mkdir -p /opt/sandbox/orcad-seed && chown sandbox:sandbox /opt/sandbox/orcad-seed
-USER sandbox
+# Pre-seed Orca's orcad Node runtime artifacts before ARG SANDBOX_USER so user-specific rebuilds
+# stay fast and `orca-ide serve` starts 100% offline inside egress-locked containers.
+RUN mkdir -p /opt/sandbox/orcad-seed /opt/sandbox/orcad-seed-home \
+    && chown -R ubuntu:ubuntu /opt/sandbox/orcad-seed /opt/sandbox/orcad-seed-home
+USER ubuntu
 RUN bash -lc 'set -euo pipefail; \
-    ORCA_USER_DATA_PATH=/opt/sandbox/orcad-seed /opt/Orca/resources/bin/orca-ide serve --port 16769 --bind 127.0.0.1 --no-pairing >/tmp/orca-seed.log 2>&1 & \
+    HOME=/opt/sandbox/orcad-seed-home ORCA_USER_DATA_PATH=/opt/sandbox/orcad-seed /opt/Orca/resources/bin/orca-ide serve --port 16769 --bind 127.0.0.1 --no-pairing >/tmp/orca-seed.log 2>&1 & \
     PID=$!; \
     for _ in $(seq 1 60); do \
       if [[ -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] && grep -q "^Orca server ready" /tmp/orca-seed.log 2>/dev/null; then break; fi; \
@@ -197,9 +168,48 @@ RUN bash -lc 'set -euo pipefail; \
 USER root
 RUN mv /opt/sandbox/orcad-seed/orcad-artifacts /opt/sandbox/orcad-artifacts \
     && echo "${ORCA_VERSION}" > /opt/sandbox/orcad-artifacts/.orca-version \
-    && rm -rf /opt/sandbox/orcad-seed \
-    && chown -R root:root /opt/sandbox/orcad-artifacts
-USER sandbox
+    && rm -rf /opt/sandbox/orcad-seed /opt/sandbox/orcad-seed-home \
+    && chown -R root:root /opt/sandbox/orcad-artifacts \
+    && chmod -R a+rX /opt/sandbox/orcad-artifacts
+
+# Copy container runtime scripts and supervisor config into /opt/sandbox (outside user home volume)
+COPY config/supervisord.conf /opt/sandbox/supervisord.conf
+COPY scripts/entrypoint.sh /opt/sandbox/entrypoint.sh
+COPY scripts/configure-opencode-ollama.py /opt/sandbox/configure-opencode-ollama.py
+RUN chmod +x /opt/sandbox/entrypoint.sh /opt/sandbox/configure-opencode-ollama.py
+
+# Parameterize runtime user after shared OS/Orca/Taskwarrior/uv/orcad-artifacts layers for fast rebuilds
+ARG SANDBOX_USER=sandbox
+
+# Replace default ubuntu user (UID 1000) with unprivileged `${SANDBOX_USER}` user (no sudo)
+RUN set -eu \
+    && if ! printf '%s\n' "${SANDBOX_USER}" | grep -Eq '^[a-z][a-z0-9_-]{0,31}$' || [ "${SANDBOX_USER}" = "root" ]; then \
+      echo "Invalid SANDBOX_USER '${SANDBOX_USER}': must match ^[a-z][a-z0-9_-]{0,31}$ and cannot be root." >&2; \
+      exit 1; \
+    fi \
+    && userdel -r ubuntu 2>/dev/null || true \
+    && useradd -m -u 1000 -s /bin/bash "${SANDBOX_USER}" \
+    && mkdir -p "/home/${SANDBOX_USER}/workspace" "/home/${SANDBOX_USER}/github" "/home/${SANDBOX_USER}/Desktop" "/home/${SANDBOX_USER}/.local/bin" \
+    && chown -R "${SANDBOX_USER}:${SANDBOX_USER}" "/home/${SANDBOX_USER}"
+
+ENV SANDBOX_USER=${SANDBOX_USER}
+ENV USER=${SANDBOX_USER}
+ENV HOME=/home/${SANDBOX_USER}
+ENV PATH="/home/${SANDBOX_USER}/.local/bin:/home/${SANDBOX_USER}/.opencode/bin:${PATH}"
+
+# Switch to unprivileged user to install opencode and agy
+USER ${SANDBOX_USER}
+WORKDIR /home/${SANDBOX_USER}
+
+# Install OpenCode CLI (use a relative symlink so home-dir renames stay intact)
+RUN curl -fsSL https://opencode.ai/install | bash \
+    && if [ -x "$HOME/.opencode/bin/opencode" ]; then ln -sf ../../.opencode/bin/opencode "$HOME/.local/bin/opencode"; fi
+
+# Install Antigravity CLI (agy)
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
+
+# Ensure bashrc loads user tool paths
+RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> "$HOME/.bashrc"
 
 EXPOSE 6080 6769
 

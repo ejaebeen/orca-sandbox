@@ -1,70 +1,95 @@
 #!/usr/bin/env bash
-# Live end-to-end verification of the orca-personal egress lockdown (ORCASBX-2 acceptance criteria).
+# Live end-to-end verification of the orca-personal profile and egress lockdown (ORCASBX-2 / ORCASBX-4).
 #
-# Spins up egress-proxy + taskchampion-sync + orca-personal in a DISPOSABLE compose project,
-# runs the checks, and tears everything down (containers, volumes, images) on exit.
+# Spins up egress-proxy + taskchampion-sync + orca-personal in a DISPOSABLE compose project
+# with non-colliding container names, host ports, and temporary config/wiki directories,
+# runs all checks, and tears everything down (containers, volumes, local images) on exit.
 #
 # Usage: ./scripts/verify-egress.sh [--keep]
-#   --keep   leave the stack running after checks (for debugging)
+#   --keep   leave the disposable stack running after checks (for debugging)
+#
+# Environment overrides:
+#   PERSONAL_USER              Container Linux user & hostname (default: jl-personal)
+#   VERIFY_PROJECT             Compose project name (default: orca-personal-verify)
+#   VERIFY_PERSONAL_CONTAINER  Override personal container name
+#   VERIFY_PROXY_CONTAINER     Override egress-proxy container name
+#   VERIFY_TASK_CONTAINER      Override taskchampion-sync container name
+#   VERIFY_NOVNC_PORT          Host port for noVNC (default: 16081)
+#   VERIFY_ORCA_SERVE_PORT     Host port for Orca serve (default: 16770)
+#   VERIFY_TASKCHAMPION_PORT   Host port for TaskChampion sync (default: 18080)
 #
 # Notes:
-# - Container names are fixed (orca-personal, orca-egress-proxy, orca-taskchampion-sync), so this
-#   refuses to run if those names are already in use. It never touches orca-sandbox.
+# - Uses non-colliding names, ports, and a temp config copy so it can run safely alongside
+#   live running orca-sandbox / orca-personal / jl-personal stacks without disturbing them.
 # - Requires host Ollama on :11434 for the Ollama checks (skipped with a warning if absent).
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
+PERSONAL_USER="${PERSONAL_USER:-jl-personal}"
 PROJECT="${VERIFY_PROJECT:-orca-personal-verify}"
+PERSONAL_CONTAINER="${VERIFY_PERSONAL_CONTAINER:-${PROJECT}-${PERSONAL_USER}}"
+PROXY_CONTAINER="${VERIFY_PROXY_CONTAINER:-${PROJECT}-egress-proxy}"
+TASK_CONTAINER="${VERIFY_TASK_CONTAINER:-${PROJECT}-taskchampion-sync}"
+NOVNC_PORT="${VERIFY_NOVNC_PORT:-16081}"
+ORCA_PORT="${VERIFY_ORCA_SERVE_PORT:-16770}"
+TASK_PORT="${VERIFY_TASKCHAMPION_PORT:-18080}"
+
 KEEP=0
 [[ "${1:-}" == "--keep" ]] && KEEP=1
 
-for name in orca-personal orca-egress-proxy orca-taskchampion-sync; do
+for name in "$PERSONAL_CONTAINER" "$PROXY_CONTAINER" "$TASK_CONTAINER"; do
   if docker inspect "$name" >/dev/null 2>&1; then
-    echo "Error: container '$name' already exists; stop that stack first (this script will not remove it)." >&2
+    echo "Error: container '$name' already exists; choose a different VERIFY_PROJECT or stop that disposable stack first." >&2
     exit 2
   fi
 done
 
 WIKI_DIR="$(mktemp -d)"
 git -C "$WIKI_DIR" init -q
-BACKUP_DIR="$(mktemp -d)"
-for f in allowed-domains.txt temp-domains.txt; do
-  [[ -f "config/$f" ]] && cp -p "config/$f" "$BACKUP_DIR/$f"
-done
+TMP_CFG="$(mktemp -d)"
+cp -p config/base-domains.txt "$TMP_CFG/base-domains.txt"
 
 compose() {
-  BIND_HOST=127.0.0.1 JL_WIKI_PATH="$WIKI_DIR" \
+  BIND_HOST=127.0.0.1 \
+  PERSONAL_USER="$PERSONAL_USER" \
+  PERSONAL_CONTAINER_NAME="$PERSONAL_CONTAINER" \
+  EGRESS_PROXY_CONTAINER="$PROXY_CONTAINER" \
+  TASKCHAMPION_CONTAINER="$TASK_CONTAINER" \
+  EGRESS_CONFIG_DIR="$TMP_CFG" \
+  PERSONAL_NOVNC_PORT="$NOVNC_PORT" \
+  PERSONAL_ORCA_SERVE_PORT="$ORCA_PORT" \
+  TASKCHAMPION_PORT="$TASK_PORT" \
+  JL_WIKI_PATH="$WIKI_DIR" \
     docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.personal.yml "$@"
 }
 
+allow_domain() {
+  EGRESS_CONFIG_DIR="$TMP_CFG" EGRESS_PROXY_CONTAINER="$PROXY_CONTAINER" \
+    ./scripts/allow-domain.sh "$@"
+}
+
 teardown() {
-  rm -f config/allowed-domains.txt config/temp-domains.txt
-  for f in allowed-domains.txt temp-domains.txt; do
-    [[ -f "$BACKUP_DIR/$f" ]] && cp -p "$BACKUP_DIR/$f" "config/$f"
-  done
-  rm -rf "$BACKUP_DIR"
   if [[ "$KEEP" == "0" ]]; then
     compose down -v --rmi local >/dev/null 2>&1 || true
-    rm -rf "$WIKI_DIR"
+    rm -rf "$WIKI_DIR" "$TMP_CFG"
   else
-    echo "Stack left running (project '$PROJECT'). Tear down with: docker compose -p $PROJECT -f docker-compose.yml -f docker-compose.personal.yml down -v --rmi local"
+    echo "Stack left running (project '$PROJECT', user '$PERSONAL_USER', config '$TMP_CFG')."
+    echo "Tear down with: PERSONAL_USER=$PERSONAL_USER PERSONAL_CONTAINER_NAME=$PERSONAL_CONTAINER EGRESS_PROXY_CONTAINER=$PROXY_CONTAINER TASKCHAMPION_CONTAINER=$TASK_CONTAINER EGRESS_CONFIG_DIR=$TMP_CFG PERSONAL_NOVNC_PORT=$NOVNC_PORT PERSONAL_ORCA_SERVE_PORT=$ORCA_PORT TASKCHAMPION_PORT=$TASK_PORT docker compose -p $PROJECT -f docker-compose.yml -f docker-compose.personal.yml down -v --rmi local && rm -rf $WIKI_DIR $TMP_CFG"
   fi
 }
 trap teardown EXIT
 
-rm -f config/allowed-domains.txt config/temp-domains.txt
-
-echo "==> Building and starting disposable stack '$PROJECT'..."
+echo "==> Building and starting disposable stack '$PROJECT' (user='$PERSONAL_USER', container='$PERSONAL_CONTAINER')..."
 if ! compose up -d --build egress-proxy taskchampion-sync orca-personal >/tmp/verify-egress-build.log 2>&1; then
-  tail -n 30 /tmp/verify-egress-build.log >&2
+  tail -n 40 /tmp/verify-egress-build.log >&2
   exit 1
 fi
 
-echo "==> Waiting for orca-personal entrypoint to finish..."
+echo "==> Waiting for $PERSONAL_CONTAINER entrypoint to finish..."
 for _ in $(seq 1 60); do
-  docker logs orca-personal 2>&1 | grep -q "supervisord started" && break
+  docker logs "$PERSONAL_CONTAINER" 2>&1 | grep -q "supervisord started" && break
   sleep 2
 done
 
@@ -74,24 +99,39 @@ check() {
   local desc="$1"; shift
   if "$@" >/dev/null 2>&1; then echo "PASS  $desc"; PASS=$((PASS + 1)); else echo "FAIL  $desc"; FAIL=$((FAIL + 1)); fi
 }
-P() { docker exec orca-personal "$@"; }
+P() { docker exec "$PERSONAL_CONTAINER" "$@"; }
 code() { P curl -s --max-time 15 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null; }
 connect_denied() { local out; out="$(P curl -sS --max-time 15 -o /dev/null "$1" 2>&1)"; grep -q "response 403" <<<"$out"; }
 reachable() { local c; c="$(code "$1")"; [[ "$c" != "000" && "$c" != "403" ]]; }
 is_code() { [[ "$(code "$2")" == "$1" ]]; }
 
 echo ""
+echo "--- User & Runtime Identity ($PERSONAL_USER) ---"
+check "whoami == $PERSONAL_USER" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' whoami)\" = '$PERSONAL_USER' ]"
+check "id -u == 1000" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' id -u)\" = 1000 ]"
+check "\$HOME == /home/$PERSONAL_USER" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' printenv HOME)\" = '/home/$PERSONAL_USER' ]"
+check "jl-wiki mounted and readable via git" P git -C "/home/${PERSONAL_USER}/jl-wiki" status
+check "opencode binary on PATH" P bash -lc 'command -v opencode'
+check "agy binary on PATH" P bash -lc 'command -v agy'
+check "task binary on PATH" P bash -lc 'command -v task'
+if [[ "$PERSONAL_USER" != "sandbox" ]]; then
+  check "zero /home/sandbox in supervisord.conf" bash -c "! docker exec '$PERSONAL_CONTAINER' grep -q '/home/sandbox' /opt/sandbox/supervisord.conf"
+  check "zero /home/sandbox in entrypoint.sh" bash -c "! docker exec '$PERSONAL_CONTAINER' grep -q '/home/sandbox' /opt/sandbox/entrypoint.sh"
+  check "zero /home/sandbox in .taskrc" bash -c "! docker exec '$PERSONAL_CONTAINER' grep -q '/home/sandbox' '/home/${PERSONAL_USER}/.taskrc'"
+fi
+
+echo ""
 echo "--- AC1: direct (non-proxy) egress fails ---"
-check "no default route in orca-personal" bash -c "! docker exec orca-personal awk 'NR>1 && \$2==\"00000000\"' /proc/net/route | grep -q ."
-check "curl --noproxy '*' https://example.com fails" bash -c "! docker exec orca-personal curl -s --max-time 5 --noproxy '*' https://example.com"
-check "curl --noproxy '*' https://1.1.1.1 fails" bash -c "! docker exec orca-personal curl -s --max-time 5 --noproxy '*' https://1.1.1.1"
+check "no default route in $PERSONAL_CONTAINER" bash -c "! docker exec '$PERSONAL_CONTAINER' awk 'NR>1 && \$2==\"00000000\"' /proc/net/route | grep -q ."
+check "curl --noproxy '*' https://example.com fails" bash -c "! docker exec '$PERSONAL_CONTAINER' curl -s --max-time 5 --noproxy '*' https://example.com"
+check "curl --noproxy '*' https://1.1.1.1 fails" bash -c "! docker exec '$PERSONAL_CONTAINER' curl -s --max-time 5 --noproxy '*' https://1.1.1.1"
 
 echo ""
 echo "--- AC2: unapproved destinations get 403 and show in 'blocked' ---"
 check "http://example.com -> 403" is_code 403 http://example.com
 check "https://example.com -> CONNECT 403" connect_denied https://example.com
 check "https://1.1.1.1 (raw IP) -> CONNECT 403" connect_denied https://1.1.1.1
-blocked_out="$(./scripts/allow-domain.sh blocked 50 2>&1)"
+blocked_out="$(allow_domain blocked 50 2>&1)"
 check "'allow-domain.sh blocked' lists example.com" grep -q "example.com" <<<"$blocked_out"
 check "'allow-domain.sh blocked' lists 1.1.1.1" grep -q "1.1.1.1" <<<"$blocked_out"
 
@@ -104,42 +144,42 @@ for h in accounts.google.com oauth2.googleapis.com www.googleapis.com antigravit
   check "$h via proxy" reachable "https://$h"
 done
 if curl -sf --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null 2>&1; then
-  check "Ollama /api/tags via egress-proxy:11434" bash -c "docker exec orca-personal curl -sf --max-time 10 http://egress-proxy:11434/api/tags | grep -q models"
-  check "Ollama /v1/models via egress-proxy:11434" bash -c "docker exec orca-personal curl -sf --max-time 10 http://egress-proxy:11434/v1/models | grep -q data"
-  check "Ollama /api/pull blocked (403)" bash -c "[ \"\$(docker exec orca-personal curl -s -o /dev/null -w '%{http_code}' -X POST -d '{\"model\":\"x\"}' http://egress-proxy:11434/api/pull)\" = 403 ]"
-  check "Ollama /api/push blocked (403)" bash -c "[ \"\$(docker exec orca-personal curl -s -o /dev/null -w '%{http_code}' -X POST -d '{\"model\":\"x\"}' http://egress-proxy:11434/api/push)\" = 403 ]"
-  check "Ollama /api/create blocked (403)" bash -c "[ \"\$(docker exec orca-personal curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://egress-proxy:11434/api/create)\" = 403 ]"
-  check "Ollama /api/delete blocked (403)" bash -c "[ \"\$(docker exec orca-personal curl -s -o /dev/null -w '%{http_code}' -X DELETE -d '{}' http://egress-proxy:11434/api/delete)\" = 403 ]"
-  check "OpenCode discovered host Ollama models" bash -c "docker exec orca-personal grep -q egress-proxy:11434 /home/sandbox/.config/opencode/opencode.json"
+  check "Ollama /api/tags via egress-proxy:11434" bash -c "docker exec '$PERSONAL_CONTAINER' curl -sf --max-time 10 http://egress-proxy:11434/api/tags | grep -q models"
+  check "Ollama /v1/models via egress-proxy:11434" bash -c "docker exec '$PERSONAL_CONTAINER' curl -sf --max-time 10 http://egress-proxy:11434/v1/models | grep -q data"
+  check "Ollama /api/pull blocked (403)" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' curl -s -o /dev/null -w '%{http_code}' -X POST -d '{\"model\":\"x\"}' http://egress-proxy:11434/api/pull)\" = 403 ]"
+  check "Ollama /api/push blocked (403)" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' curl -s -o /dev/null -w '%{http_code}' -X POST -d '{\"model\":\"x\"}' http://egress-proxy:11434/api/push)\" = 403 ]"
+  check "Ollama /api/create blocked (403)" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' http://egress-proxy:11434/api/create)\" = 403 ]"
+  check "Ollama /api/delete blocked (403)" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' curl -s -o /dev/null -w '%{http_code}' -X DELETE -d '{}' http://egress-proxy:11434/api/delete)\" = 403 ]"
+  check "OpenCode discovered host Ollama models" bash -c "docker exec '$PERSONAL_CONTAINER' grep -q egress-proxy:11434 '/home/${PERSONAL_USER}/.config/opencode/opencode.json'"
 else
   echo "WARN  host Ollama not reachable on 127.0.0.1:11434; skipping Ollama checks"
 fi
-check "taskchampion-sync:8080 (internal)" bash -c "[ \"\$(docker exec orca-personal curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://taskchampion-sync:8080)\" != 000 ]"
-check "127.0.0.1:8080 TaskChampion (host-forwarded)" bash -c "[ \"\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:8080)\" != 000 ]"
-check "127.0.0.1:6081 noVNC (host-forwarded)" bash -c "[ \"\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:6081/vnc.html)\" = 200 ]"
-check "127.0.0.1:6770 Orca serve (host-forwarded)" nc -z 127.0.0.1 6770
-check "Orca serve started offline" bash -c "for i in \$(seq 1 30); do docker exec orca-personal grep -q 'Orca server ready' /tmp/orca-serve.out.log && exit 0; sleep 2; done; exit 1"
+check "taskchampion-sync:8080 (internal)" bash -c "[ \"\$(docker exec '$PERSONAL_CONTAINER' curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://taskchampion-sync:8080)\" != 000 ]"
+check "127.0.0.1:${TASK_PORT} TaskChampion (host-forwarded)" bash -c "[ \"\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:${TASK_PORT})\" != 000 ]"
+check "127.0.0.1:${NOVNC_PORT} noVNC (host-forwarded)" bash -c "[ \"\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:${NOVNC_PORT}/vnc.html)\" = 200 ]"
+check "127.0.0.1:${ORCA_PORT} Orca serve (host-forwarded)" nc -z 127.0.0.1 "$ORCA_PORT"
+check "Orca serve started offline" bash -c "for i in \$(seq 1 30); do docker exec '$PERSONAL_CONTAINER' grep -q 'Orca server ready' /tmp/orca-serve.out.log && exit 0; sleep 2; done; exit 1"
 
 echo ""
-echo "--- AC4: live allowlist reload without restarting orca-personal ---"
-started_before="$(docker inspect -f '{{.State.StartedAt}}' orca-personal)"
-./scripts/allow-domain.sh add example.com >/dev/null 2>&1
+echo "--- AC4: live allowlist reload without restarting $PERSONAL_CONTAINER ---"
+started_before="$(docker inspect -f '{{.State.StartedAt}}' "$PERSONAL_CONTAINER")"
+allow_domain add example.com >/dev/null 2>&1
 check "after 'add example.com' -> https://example.com 200" is_code 200 https://example.com
-./scripts/allow-domain.sh remove example.com >/dev/null 2>&1
+allow_domain remove example.com >/dev/null 2>&1
 check "after 'remove example.com' -> CONNECT 403" connect_denied https://example.com
-./scripts/allow-domain.sh temp example.com >/dev/null 2>&1
+allow_domain temp example.com >/dev/null 2>&1
 check "after 'temp example.com' -> https://example.com 200" is_code 200 https://example.com
-./scripts/allow-domain.sh clear-temp >/dev/null 2>&1
+allow_domain clear-temp >/dev/null 2>&1
 check "after 'clear-temp' -> CONNECT 403" connect_denied https://example.com
-check "orca-personal was not restarted" bash -c "[ \"\$(docker inspect -f '{{.State.StartedAt}}' orca-personal)\" = '$started_before' ]"
+check "$PERSONAL_CONTAINER was not restarted" bash -c "[ \"\$(docker inspect -f '{{.State.StartedAt}}' '$PERSONAL_CONTAINER')\" = '$started_before' ]"
 
 echo ""
 echo "--- Hardening ---"
-./scripts/allow-domain.sh temp localtest.me >/dev/null 2>&1
+allow_domain temp localtest.me >/dev/null 2>&1
 check "allowlisted name resolving to 127.0.0.1 still denied (SSRF)" is_code 403 http://localtest.me
-./scripts/allow-domain.sh clear-temp >/dev/null 2>&1
-check "allowlist mount is read-only in egress-proxy" bash -c "! docker exec orca-egress-proxy touch /etc/squid/config/.rw-test"
-check "allowlist config not mounted in orca-personal" bash -c "! docker exec orca-personal test -e /etc/squid/config/base-domains.txt"
+allow_domain clear-temp >/dev/null 2>&1
+check "allowlist mount is read-only in $PROXY_CONTAINER" bash -c "! docker exec '$PROXY_CONTAINER' touch /etc/squid/config/.rw-test"
+check "allowlist config not mounted in $PERSONAL_CONTAINER" bash -c "! docker exec '$PERSONAL_CONTAINER' test -e /etc/squid/config/base-domains.txt"
 
 echo ""
 echo "passed=$PASS failed=$FAIL"
