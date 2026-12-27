@@ -62,6 +62,7 @@ Set `PERSONAL_USER` in `.env` (must match `^[a-z][a-z0-9_-]{0,31}$`) to customiz
   - Enforces a 2-tier host-mounted (`:ro`) allowlist: version-controlled `config/base-domains.txt` (`api.telegram.org`, verified `agy`/Google OAuth, and Gmail/Calendar API hostnames) plus gitignored `config/allowed-domains.txt` (persistent) and `config/temp-domains.txt` (temporary until `clear-temp`/`remove`; survives restarts).
   - Blocks raw IP literals, private/loopback/link-local destinations (SSRF / DNS-rebinding defense), non-443 `CONNECT`, and any non-allowlisted domain with HTTP `403`.
   - Forwards host-bound ports (`6770` Orca, `6081` noVNC, `8080` TaskChampion) into `personal_internal` and reverse-proxies Mac Studio host Ollama (`host.docker.internal:11434`) to `egress-proxy:11434` (`http://egress-proxy:11434/v1`), exposing **only** inference and read-only endpoints (`/api/{tags,show,chat,generate,embed,embeddings,ps,version}`, `/v1/{models,chat/completions,completions,embeddings}`). Model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`, `/api/blobs`) returns `403` so the agent cannot use host Ollama's internet access to exfiltrate data via a custom registry.
+  - Reverse-proxies the Mac Studio **itsaplan** REST API (`host.docker.internal:3000`) to `egress-proxy:3000`, exposing **only** the routes the `request-domain` CLI needs to file egress-domain approval tickets: `GET /projects/<KEY>` (project scaffold), `GET /projects/<KEY>/issues[/search|/<N>]` (list/search/read), `POST /projects/<KEY>/issues` (create), and `POST /issues/<N>/comments` (comment). The full `/mcp` tool surface, `/docs`, and every other REST route (issue update/delete, project/member/role/agent/webhook management, ...) return `403`, so a bot can never gain broad `itsaplan` access or write access to the Squid allowlist — only file deduplicated approval tickets.
   - Configures `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, `AGENT_BROWSER_PROXY`, and Orca Electron/Chromium `--proxy-server` inside `orca-personal` without affecting the default throwaway `orca-sandbox` profile.
 - **No SQLite over VirtioFS:** `orca-personal` and your Mac desktop keep separate local Taskwarrior SQLite databases and sync end-to-end encrypted via the local `taskchampion-sync` container (`127.0.0.1:8080`, or your Tailscale IP via `BIND_HOST`).
 - **Dedicated agent Google account (recommended):** Do not sign into personal Gmail or personal accounts inside Orca's browser. Create a dedicated agent Google account, share your personal Google Calendar to it, and use Gmail filters on your personal inbox to forward only low-risk categories (appointments, travel, deliveries) to the agent account.
@@ -162,7 +163,25 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 ./scripts/allow-domain.sh list
 ```
 
-**Request / approval workflow:**
+**Request / approval workflow (bots, `request-domain` CLI):**
+
+Bots inside `orca-personal` never touch the allowlists or `itsaplan` directly. When a task fails with HTTP `403` from Squid, the bot files a deduplicated approval ticket through the scoped `egress-proxy:3000` itsaplan reverse proxy:
+
+```bash
+# Inside orca-personal (ITSAPLAN_API_URL/ITSAPLAN_API_KEY/ITSAPLAN_EGRESS_PROJECT
+# come from .env; egress-proxy:3000 is exempt from Squid via NO_PROXY):
+request-domain www.example.com --reason "Fetch test page" --temp   # or --permanent
+# -> prints the ticket key, e.g. ORCASBX-7 (an existing open ticket for the
+#    same domain returns its key instead of creating a duplicate)
+
+# On the Mac Studio host, approve it (validates the domain, runs
+# allow-domain.sh, comments on the ticket, moves it to Done):
+./scripts/approve-domain-ticket.sh ORCASBX-7 --temp        # or --permanent
+```
+
+`request-domain` validates the domain with the same syntax rules as `allow-domain.sh` (rejecting raw IPs, `localhost`, and malformed hostnames) *before* any API call, fails fast when `ITSAPLAN_API_KEY` is unset, and records the requesting bot, reason, recommended scope, and the exact `./scripts/allow-domain.sh` command on the ticket. `approve-domain-ticket.sh` resolves `ITSAPLAN_API_URL`/`ITSAPLAN_API_KEY` from the environment or `.env` and defaults to the scope recorded on the ticket.
+
+**Request / approval workflow (manual):**
 1. When an agent or browser task inside `orca-personal` fails with HTTP `403` from Squid, run `./scripts/allow-domain.sh blocked` on the Mac Studio host to inspect the exact denied hostname.
 2. Decide whether to grant temporary access (`temp`) or persistent access (`add`). Squid reloads live via `squid -k reconfigure` without restarting `orca-personal`.
 3. When temporary access is no longer needed, run `./scripts/allow-domain.sh remove <domain>` or `./scripts/allow-domain.sh clear-temp`.
@@ -187,12 +206,24 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 # Hermetic unit tests for allow-domain.sh (no Docker needed)
 ./tests/test_allow_domain.sh
 
+# Hermetic unit tests for the request-domain CLI + approve-domain-ticket.sh
+# (no Docker, no live itsaplan: a stdlib fake API server exercises create,
+#  dedupe, invalid-input rejection, and the approve flow)
+./tests/test_request_domain.sh
+
 # Live end-to-end acceptance checks in a disposable compose project (torn down automatically).
 # Uses non-colliding container names, host ports, and a temp config dir so it can run safely
 # alongside live running orca-sandbox / orca-personal / jl-personal stacks.
 ./scripts/verify-egress.sh
 # Or verify a custom username:
 PERSONAL_USER=test-personal VERIFY_PROJECT=orca-test-verify ./scripts/verify-egress.sh
+
+# Live ORCASBX-5 checks in a disposable compose project: scoped itsaplan proxy
+# allow/deny + a REAL create+dedupe run of request-domain inside orca-personal
+# against your local itsaplan (creates a real ORCASBX ticket for www.example.com
+# and leaves it in place for you to approve or cancel; skips the live section
+# with a warning when no itsaplan key/host API is available).
+./scripts/verify-request-domain.sh
 ```
 
 ### Backing Up `~/jl-wiki`

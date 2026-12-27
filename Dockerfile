@@ -178,6 +178,12 @@ COPY scripts/entrypoint.sh /opt/sandbox/entrypoint.sh
 COPY scripts/configure-opencode-ollama.py /opt/sandbox/configure-opencode-ollama.py
 RUN chmod +x /opt/sandbox/entrypoint.sh /opt/sandbox/configure-opencode-ollama.py
 
+# request-domain CLI: files deduplicated egress-domain approval tickets in itsaplan
+# through the scoped egress-proxy:3000 reverse proxy (ORCASBX-5). Stdlib-only
+# Python; talks REST (x-api-key) to the itsaplan API via ITSAPLAN_API_URL.
+COPY scripts/request-domain /usr/local/bin/request-domain
+RUN chmod 755 /usr/local/bin/request-domain
+
 # Parameterize runtime user after shared OS/Orca/Taskwarrior/uv/orcad-artifacts layers for fast rebuilds
 ARG SANDBOX_USER=sandbox
 
