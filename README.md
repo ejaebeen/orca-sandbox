@@ -56,7 +56,7 @@ Keep your throwaway playground (`orca-sandbox`, user `sandbox`, port `6769`) com
 Set `PERSONAL_USER` in `.env` (must match `^[a-z][a-z0-9_-]{0,31}$`) to customize the Linux username, `/home/<PERSONAL_USER>`, `container_name`, and `hostname`. The Compose service DNS name remains `orca-personal` so `egress-proxy` routes transparently for any user.
 
 ### Security Boundaries for `orca-personal`
-- **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`) and read-only `jl-agent-kit` seed—still zero host `~`, `~/.ssh`, `~/.config`, or `~/.task` mounts.
+- **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`), read-only `jl-agent-kit` seed, and the optional per-user read-only profile overlay (`profiles/${PERSONAL_USER:-jl-personal}` -> `/seed/personal-profile:ro`)—still zero host `~`, `~/.ssh`, `~/.gemini`, `~/.config`, or `~/.task` mounts.
 - **Internal-only network (`personal_internal`):** Both `orca-personal` and `taskchampion-sync` attach exclusively to a Docker `internal: true` network with zero default route to the internet and zero external DNS resolution. Throwaway `orca-sandbox` containers on the default network cannot reach `orca-personal` or `taskchampion-sync`.
 - **Host-enforced domain allowlist (`egress-proxy`):** An unprivileged Squid + TCP forwarding sidecar (`orca-egress-proxy`) bridges `personal_internal` and `personal_external`:
   - Enforces a 2-tier host-mounted (`:ro`) allowlist: version-controlled `config/base-domains.txt` (`api.telegram.org`, verified `agy`/Google OAuth, and Gmail/Calendar API hostnames) plus gitignored `config/allowed-domains.txt` (persistent) and `config/temp-domains.txt` (temporary until `clear-temp`/`remove`; survives restarts).
@@ -92,6 +92,42 @@ Set `PERSONAL_USER` in `.env` (must match `^[a-z][a-z0-9_-]{0,31}$`) to customiz
    task sync
    docker exec jl-personal bash -lc 'git -C ~/jl-wiki status && task sync'
    ```
+
+### Host-Controlled Personal Profile & Isolated Gmail/Calendar MCP (`workspace-mcp`)
+
+Because `orca-personal` never mounts host `~/.gemini` or `~/.config/opencode`, you can control exactly what enters `orca-personal` from a gitignored host directory at `profiles/${PERSONAL_USER:-jl-personal}/` (overridable via `PERSONAL_PROFILE_DIR` in `.env`, mounted `:ro` at `/seed/personal-profile`). Throwaway `orca-sandbox` never mounts this directory and stays completely untouched.
+
+The image pre-installs `workspace-mcp` outside `/home/${PERSONAL_USER}` (at `/opt/uv-tools` with `/usr/local/bin/workspace-mcp`) so it runs **100% offline over `stdio`** inside Squid lockdown, persists across home volume resets, and avoids the frequent OAuth re-authentication dropouts seen with OpenCode's remote-MCP OAuth client. `config/base-domains.txt` already allowlists `accounts.google.com`, `oauth2.googleapis.com`, `www.googleapis.com`, `gmail.googleapis.com`, and `calendar-json.googleapis.com`.
+
+1. Copy the secret-free template into your per-user gitignored profile directory:
+   ```bash
+   cp -R profiles/example profiles/jl-personal
+   ```
+2. Edit `profiles/jl-personal/`:
+   - **`manifest.json`**: Controls which `jl-agent-kit` content flows into `orca-personal` before `sync.py` runs (and prunes removed items on subsequent restarts):
+     - `"skills"`: `"all"` or an explicit allowlist of skill names (e.g. `["jl-wiki"]`)
+     - `"plugins"`: `"all"` or an explicit allowlist of plugin names (e.g. `[]` or `["session-status"]`)
+     - `"rules"`: `"inherit"` (`jl-agent-kit/AGENTS.md`), `"override"` (profile `rules/AGENTS.md`), or `"append"` (`jl-agent-kit/AGENTS.md` + profile addendum)
+   - **`agy/mcp_config.json`**: Written to `~/.gemini/config/mcp_config.json` (`0600`) on every start so the host stays the single source of truth.
+   - **`opencode/mcp.json`**: Merged into `~/.config/opencode/opencode.json` on every start without clobbering auto-discovered Ollama `provider` entries or synced `plugins`; stale MCP entries removed from the host profile are dropped automatically.
+   - **`rules/AGENTS.md`**: Personal-assistant rules file used when `"rules"` is `"override"` or `"append"`.
+   - **`credentials/`** *(optional, gitignored)*: Initial OAuth client/token seed files copied into `~/.config/personal-mcp/` (`0700` dir, `0600` files) **only if missing** so runtime OAuth token refreshes persist in `orca_personal_home`. Set `RESEED_PERSONAL_CREDENTIALS=1` to force overwriting existing files.
+   - **Read-only Gmail/Calendar access *(optional)*:** Add `"--read-only"` to the `workspace-mcp` args/command array in `agy/mcp_config.json` and `opencode/mcp.json` to restrict OAuth scopes and hide mutating mail/calendar tools.
+3. Set up OAuth credentials for the **dedicated agent Google account** in Google Cloud Console:
+   1. Create a GCP project signed in as the dedicated agent Google account and enable the **Gmail API** and **Google Calendar API**.
+   2. Configure the **OAuth consent screen** (External), add Gmail/Calendar scopes, and add the dedicated agent account as a test user while verifying setup.
+   3. **Switch the OAuth consent screen publishing status from *Testing* to free *In Production*:** Apps left in *Testing* expire refresh tokens every **7 days**, forcing weekly re-authentication; publishing as *In Production* is free and eliminates the 7-day expiry (for a personal single-account Desktop app you can proceed past Google's unverified-app warning during your one-time sign-in).
+   4. Create an **OAuth Client ID** of type **Desktop app**, download the JSON, and save it to:
+      ```text
+      profiles/jl-personal/credentials/client_secret.json
+      ```
+   5. Recreate `orca-personal` so `/opt/sandbox/apply-personal-profile.py` applies the profile and seeds `client_secret.json` (`0600`) into `~/.config/personal-mcp/`:
+      ```bash
+      docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --force-recreate orca-personal
+      ```
+   6. Complete the initial interactive Google OAuth login once inside `orca-personal` (or seed an already-authorized token file into `profiles/jl-personal/credentials/`). Subsequent restarts preserve refreshed tokens inside `orca_personal_home`.
+
+*(When `/seed/personal-profile` is absent or empty, `apply-personal-profile.py` is a clean no-op. Malformed JSON or invalid manifest fields fail fast before `sync.py` runs.)*
 
 ### Migrating an Existing `/home/sandbox` Personal Volume
 
@@ -133,7 +169,7 @@ EGRESS_CONFIG_DIR="$PWD/config" \
   docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --build orca-personal taskchampion-sync egress-proxy
 ```
 
-Pass `EGRESS_PROXY_CONTAINER=alex-egress-proxy` when managing that instance's allowlist with `./scripts/allow-domain.sh`.
+Pass `EGRESS_PROXY_CONTAINER=alex-egress-proxy` when managing that instance's allowlist with `./scripts/allow-domain.sh`. Each instance automatically mounts only its own isolated `profiles/<PERSONAL_USER>/` directory (or override `PERSONAL_PROFILE_DIR`).
 
 ### Managing Egress Domains (`scripts/allow-domain.sh`)
 

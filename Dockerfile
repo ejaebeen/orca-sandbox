@@ -142,6 +142,18 @@ RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' > /etc/profi
 # Install uv system-wide so it persists regardless of user home volume state
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
+# Pre-install workspace-mcp outside /home/${SANDBOX_USER} so it persists across home
+# volume resets and runs 100% offline over stdio inside Squid-locked containers.
+RUN mkdir -p /opt/uv-tools /opt/uv-python \
+    && UV_TOOL_DIR=/opt/uv-tools \
+       UV_TOOL_BIN_DIR=/usr/local/bin \
+       UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+       UV_CACHE_DIR=/tmp/uv-cache \
+       uv tool install workspace-mcp \
+    && rm -rf /tmp/uv-cache \
+    && chmod -R a+rX /opt/uv-tools /opt/uv-python \
+    && chmod a+rx /usr/local/bin/workspace-mcp
+
 # Install compiled Taskwarrior 3.x binary and rc themes matching macOS TaskChampion SQLite format
 COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/bin/task /usr/local/bin/task
 COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/share/doc/task/rc /usr/local/share/doc/task/rc
@@ -176,7 +188,8 @@ RUN mv /opt/sandbox/orcad-seed/orcad-artifacts /opt/sandbox/orcad-artifacts \
 COPY config/supervisord.conf /opt/sandbox/supervisord.conf
 COPY scripts/entrypoint.sh /opt/sandbox/entrypoint.sh
 COPY scripts/configure-opencode-ollama.py /opt/sandbox/configure-opencode-ollama.py
-RUN chmod +x /opt/sandbox/entrypoint.sh /opt/sandbox/configure-opencode-ollama.py
+COPY scripts/apply-personal-profile.py /opt/sandbox/apply-personal-profile.py
+RUN chmod +x /opt/sandbox/entrypoint.sh /opt/sandbox/configure-opencode-ollama.py /opt/sandbox/apply-personal-profile.py
 
 # Parameterize runtime user after shared OS/Orca/Taskwarrior/uv/orcad-artifacts layers for fast rebuilds
 ARG SANDBOX_USER=sandbox
@@ -210,6 +223,9 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 
 # Ensure bashrc loads user tool paths
 RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> "$HOME/.bashrc"
+
+# Verify pre-installed workspace-mcp is executable by the unprivileged runtime user offline
+RUN /usr/local/bin/workspace-mcp --help >/dev/null
 
 EXPOSE 6080 6769
 

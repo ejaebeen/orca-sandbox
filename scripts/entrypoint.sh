@@ -43,6 +43,12 @@ fi
 # 2. Configure OpenCode Ollama provider (auto-discovers models from host.docker.internal:11434)
 python3 /opt/sandbox/configure-opencode-ollama.py || true
 
+# 2b. Apply host-controlled personal profile overlay (no-op when /seed/personal-profile is absent/empty;
+#     fails fast on malformed JSON or invalid manifest fields before sync.py runs)
+if [[ -f /opt/sandbox/apply-personal-profile.py ]]; then
+  python3 /opt/sandbox/apply-personal-profile.py
+fi
+
 # 3. Sync jl-agent-kit into ~/.agents, OpenCode, agy, and ~/.local/bin/pr-gate
 if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
   echo "[${USER}] Running jl-agent-kit sync.py..."
