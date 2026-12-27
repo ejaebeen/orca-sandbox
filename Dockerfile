@@ -107,6 +107,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && rm -rf /var/lib/apt/lists/*
 
 # Wrapper so launching Orca GUI inside an unprivileged container passes safe Electron flags
+# and honors egress proxy settings (when configured on orca-personal) without affecting orca-sandbox.
 RUN cat <<'EOF' > /usr/local/bin/orca-sandbox-launch
 #!/usr/bin/env bash
 set -euo pipefail
@@ -121,7 +122,17 @@ if [[ -z "$BIN" ]]; then
   echo "Orca GUI binary not found in /opt/Orca" >&2
   exit 1
 fi
-exec "$BIN" --no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox "$@"
+ARGS=(--no-sandbox --disable-dev-shm-usage --disable-gpu-sandbox)
+PROXY_SERVER="${ORCA_PROXY_SERVER:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}"
+if [[ -n "$PROXY_SERVER" ]]; then
+  ARGS+=("--proxy-server=${PROXY_SERVER}")
+  if [[ -n "${NO_PROXY:-}" ]]; then
+    BYPASS="${NO_PROXY//,/;}"
+    BYPASS="${BYPASS//::1/[::1]}"
+    ARGS+=("--proxy-bypass-list=${BYPASS}")
+  fi
+fi
+exec "$BIN" "${ARGS[@]}" "$@"
 EOF
 RUN chmod +x /usr/local/bin/orca-sandbox-launch
 
@@ -164,6 +175,31 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 
 # Ensure bashrc loads user tool paths
 RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> /home/sandbox/.bashrc
+
+# Pre-seed Orca's orcad Node runtime artifacts at build time so `orca-ide serve` starts 100% offline
+# inside egress-locked containers (no runtime Node download needed on fresh volumes).
+USER root
+RUN mkdir -p /opt/sandbox/orcad-seed && chown sandbox:sandbox /opt/sandbox/orcad-seed
+USER sandbox
+RUN bash -lc 'set -euo pipefail; \
+    ORCA_USER_DATA_PATH=/opt/sandbox/orcad-seed /opt/Orca/resources/bin/orca-ide serve --port 16769 --bind 127.0.0.1 --no-pairing >/tmp/orca-seed.log 2>&1 & \
+    PID=$!; \
+    for _ in $(seq 1 60); do \
+      if [[ -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] && grep -q "^Orca server ready" /tmp/orca-seed.log 2>/dev/null; then break; fi; \
+      sleep 1; \
+    done; \
+    kill "$PID" 2>/dev/null || true; \
+    wait "$PID" 2>/dev/null || true; \
+    if [[ ! -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] || ! grep -q "^Orca server ready" /tmp/orca-seed.log; then \
+      echo "Failed to pre-seed Orca orcad-artifacts:" >&2; cat /tmp/orca-seed.log >&2; exit 1; \
+    fi; \
+    rm -f /tmp/orca-seed.log'
+USER root
+RUN mv /opt/sandbox/orcad-seed/orcad-artifacts /opt/sandbox/orcad-artifacts \
+    && echo "${ORCA_VERSION}" > /opt/sandbox/orcad-artifacts/.orca-version \
+    && rm -rf /opt/sandbox/orcad-seed \
+    && chown -R root:root /opt/sandbox/orcad-artifacts
+USER sandbox
 
 EXPOSE 6080 6769
 

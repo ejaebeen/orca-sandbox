@@ -1,4 +1,43 @@
 services:
+  egress-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.egress-proxy
+    container_name: orca-egress-proxy
+    hostname: egress-proxy
+    restart: unless-stopped
+    init: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      personal_internal:
+        aliases:
+          - egress-proxy
+          - ollama
+          - host.docker.internal
+      personal_external:
+    ports:
+      # Forward host-bound personal profile ports into internal-only containers
+      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_NOVNC_PORT:-6081}:6080"
+      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_ORCA_SERVE_PORT:-6770}:${PERSONAL_ORCA_SERVE_PORT:-6770}"
+      - "${BIND_HOST:-127.0.0.1}:${TASKCHAMPION_PORT:-8080}:8080"
+    environment:
+      PERSONAL_ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
+    volumes:
+      # Mount host ./config read-only so egress-proxy (and orca-personal) can never edit allowlists,
+      # while atomic host updates to allowed-domains.txt / temp-domains.txt propagate immediately.
+      - ./config:/etc/squid/config:ro
+    healthcheck:
+      test: ["CMD-SHELL", "for p in 3128 11434 6080 ${PERSONAL_ORCA_SERVE_PORT:-6770} 8080; do nc -z 127.0.0.1 $$p || exit 1; done"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s
+
   taskchampion-sync:
     image: ghcr.io/gothenburgbitfactory/taskchampion-sync-server:${TASKCHAMPION_SERVER_VERSION:-latest}
     container_name: orca-taskchampion-sync
@@ -21,10 +60,7 @@ services:
     security_opt:
       - no-new-privileges:true
     networks:
-      - personal
-    ports:
-      # Localhost by default (or Tailscale IP via BIND_HOST) for macOS desktop `task sync`
-      - "${BIND_HOST:-127.0.0.1}:${TASKCHAMPION_PORT:-8080}:8080"
+      - personal_internal
     environment:
       LISTEN: "0.0.0.0:8080"
       DATA_DIR: /var/lib/taskchampion-sync-server
@@ -44,7 +80,10 @@ services:
     hostname: orca-personal
     restart: unless-stopped
     depends_on:
-      - taskchampion-sync
+      egress-proxy:
+        condition: service_healthy
+      taskchampion-sync:
+        condition: service_started
     shm_size: "2gb"
     init: true
     # Same hardened posture as orca-sandbox: non-root, no caps, no host ~ or ~/.task mount
@@ -53,20 +92,26 @@ services:
     security_opt:
       - no-new-privileges:true
     networks:
-      - personal
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      # Distinct ports from orca-sandbox (6080/6769) so both profiles can run side-by-side
-      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_NOVNC_PORT:-6081}:6080"
-      - "${BIND_HOST:-127.0.0.1}:${PERSONAL_ORCA_SERVE_PORT:-6770}:${PERSONAL_ORCA_SERVE_PORT:-6770}"
+      # Attached exclusively to internal: true network — zero direct internet route or external DNS
+      - personal_internal
     environment:
       DISPLAY: ":1"
       SCREEN_RESOLUTION: ${SCREEN_RESOLUTION:-1920x1080x24}
       VNC_PASSWORD: ${VNC_PASSWORD:-}
       NOVNC_PORT: ${PERSONAL_NOVNC_PORT:-6081}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+      # Route Ollama through egress-proxy TCP forwarder into Mac Studio host.docker.internal:11434
+      OLLAMA_BASE_URL: ${PERSONAL_OLLAMA_BASE_URL:-http://egress-proxy:11434/v1}
       OLLAMA_DEFAULT_MODEL: ${OLLAMA_DEFAULT_MODEL:-qwen3-coder:30b}
+      # Route all external HTTP/HTTPS traffic through Squid allowlist proxy
+      HTTP_PROXY: http://egress-proxy:3128
+      HTTPS_PROXY: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      NO_PROXY: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
+      no_proxy: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
+      ORCA_PROXY_SERVER: http://egress-proxy:3128
+      AGENT_BROWSER_PROXY: http://egress-proxy:3128
+      AGENT_BROWSER_PROXY_BYPASS: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
       AUTOSTART_ORCA: ${AUTOSTART_ORCA:-0}
       ORCA_SERVE: ${ORCA_SERVE:-1}
       ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
@@ -88,8 +133,11 @@ services:
       - orca_personal_home:/home/sandbox
 
 networks:
-  # Isolated from default network so throwaway orca-sandbox cannot reach orca-personal or taskchampion-sync
-  personal:
+  # Strictly internal network: zero default gateway to internet, zero external DNS
+  personal_internal:
+    internal: true
+  # External bridge attached ONLY to egress-proxy (Squid allowlist + Ollama forwarder)
+  personal_external:
 
 volumes:
   orca_personal_home:

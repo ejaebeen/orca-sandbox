@@ -22,13 +22,37 @@ if [[ -d /seed/jl-agent-kit ]]; then
   fi
 fi
 
+# 1b. Seed pre-warmed Orca orcad-artifacts so `orca-ide serve` works offline. Re-seed when the
+#     image's Orca version differs from the stamp in the persistent home volume (e.g. after upgrades).
+ORCAD_SEED=/opt/sandbox/orcad-artifacts
+ORCAD_DEST="$HOME/.config/orca/orcad-artifacts"
+if [[ -d "$ORCAD_SEED" ]]; then
+  SEED_VER="$(cat "$ORCAD_SEED/.orca-version" 2>/dev/null || true)"
+  DEST_VER="$(cat "$ORCAD_DEST/.orca-version" 2>/dev/null || true)"
+  if [[ ! -d "$ORCAD_DEST/node" || "$SEED_VER" != "$DEST_VER" ]]; then
+    echo "[sandbox] Seeding pre-warmed Orca runtime artifacts (${SEED_VER:-unknown})..."
+    rm -rf "$ORCAD_DEST"
+    mkdir -p "$ORCAD_DEST"
+    cp -R "$ORCAD_SEED/." "$ORCAD_DEST/"
+  fi
+fi
+
 # 2. Configure OpenCode Ollama provider (auto-discovers models from host.docker.internal:11434)
 python3 /opt/sandbox/configure-opencode-ollama.py || true
 
 # 3. Sync jl-agent-kit into ~/.agents, OpenCode, agy, and ~/.local/bin/pr-gate
 if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
   echo "[sandbox] Running jl-agent-kit sync.py..."
-  (cd "$HOME/github/jl-agent-kit" && uv run scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+  UV_ARGS=(run)
+  # Egress-locked profiles (orca-personal) cannot reach PyPI; sync.py has no runtime dependencies.
+  if [[ -n "${HTTPS_PROXY:-}${ORCA_PROXY_SERVER:-}" ]]; then
+    UV_ARGS+=(--offline --no-dev)
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    (cd "$HOME/github/jl-agent-kit" && uv "${UV_ARGS[@]}" scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+  else
+    (cd "$HOME/github/jl-agent-kit" && python3 scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+  fi
 fi
 
 # 4. Configure git safe.directory and default identity when jl-wiki is mounted

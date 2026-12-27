@@ -1,0 +1,22 @@
+FROM alpine:3.21
+
+RUN apk add --no-cache \
+    bash \
+    ca-certificates \
+    nginx \
+    socat \
+    squid \
+    && mkdir -p /var/log/squid /var/run/squid /var/cache/squid /etc/squid/config \
+    && chown -R squid:squid /var/log/squid /var/run/squid /var/cache/squid
+
+COPY config/squid.conf /etc/squid/squid.conf
+COPY config/ollama-proxy.conf /etc/nginx/ollama-proxy.conf
+COPY scripts/egress-reload.sh /usr/local/bin/egress-reload.sh
+COPY scripts/egress-entrypoint.sh /usr/local/bin/egress-entrypoint.sh
+RUN chmod 755 /usr/local/bin/egress-reload.sh /usr/local/bin/egress-entrypoint.sh
+
+USER squid
+
+EXPOSE 3128 6080 6770 8080 11434
+
+ENTRYPOINT ["/usr/local/bin/egress-entrypoint.sh"]
