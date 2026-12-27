@@ -7,3 +7,5 @@ config/temp-domains.txt
 config/.allowlist.tmp.*
 profiles/*
 !profiles/example/
+__pycache__/
+*.py[cod]
