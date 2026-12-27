@@ -216,6 +216,13 @@ def _validate_agy_mcp(profile_dir: Path, home: Path) -> dict[str, Any] | None:
                 f"Invalid config for agy MCP server '{name}': expected object, got {type(cfg).__name__}"
             )
         server_copy = dict(cfg)
+        if "args" in server_copy:
+            raw_args = server_copy["args"]
+            if not isinstance(raw_args, list) or not all(isinstance(part, str) for part in raw_args):
+                raise ProfileError(
+                    f"Invalid 'args' for agy MCP server '{name}': must be a list of strings"
+                )
+            server_copy["args"] = [_expand_tilde(part, home) for part in raw_args]
         if "env" in server_copy:
             server_copy["env"] = _expand_string_map(
                 server_copy["env"], f"agy/mcp_config.json mcpServers.{name}.env", home
@@ -239,7 +246,27 @@ def _validate_opencode_mcp(profile_dir: Path, home: Path) -> tuple[bool, dict[st
             raise ProfileError(
                 f"Unknown top-level key(s) in opencode/mcp.json: {', '.join(unknown)} (expected 'mcp' and optional '$schema')"
             )
-        raw_servers = data.get("mcp", {})
+        raw_mcp = data.get("mcp", {})
+        if not isinstance(raw_mcp, dict):
+            raise ProfileError(
+                f"Expected JSON object for 'mcp' in opencode/mcp.json, got {type(raw_mcp).__name__}"
+            )
+        # Support canonical OpenCode v2 {"mcp": {"servers": {...}}} as well as v1 {"mcp": {<name>: {...}}}
+        if "servers" in raw_mcp and isinstance(raw_mcp["servers"], dict) and not (
+            "type" in raw_mcp["servers"] or "command" in raw_mcp["servers"] or "url" in raw_mcp["servers"]
+        ):
+            extra_mcp_keys = sorted(set(raw_mcp.keys()) - {"servers"})
+            if extra_mcp_keys:
+                raise ProfileError(
+                    f"Unknown key(s) alongside 'mcp.servers' in opencode/mcp.json: {', '.join(extra_mcp_keys)}"
+                )
+            raw_servers = raw_mcp["servers"]
+        else:
+            raw_servers = raw_mcp
+    elif "servers" in data and len(data) == 1 and isinstance(data["servers"], dict) and not (
+        "type" in data["servers"] or "command" in data["servers"] or "url" in data["servers"]
+    ):
+        raw_servers = data["servers"]
     else:
         raw_servers = data
 
@@ -268,6 +295,7 @@ def _validate_opencode_mcp(profile_dir: Path, home: Path) -> tuple[bool, dict[st
                 raise ProfileError(
                     f"Invalid 'command' for OpenCode MCP server '{name}': must be a list of strings"
                 )
+            server_copy["command"] = [_expand_tilde(part, home) for part in cmd]
         if "environment" in server_copy:
             server_copy["environment"] = _expand_string_map(
                 server_copy["environment"], f"opencode/mcp.json mcp.{name}.environment", home
@@ -568,6 +596,22 @@ def apply_personal_profile(
     reseed_credentials: bool = False,
 ) -> int:
     if _is_profile_empty(profile_dir):
+        state = _load_state(home)
+        if not state["agy_mcp_managed"] and not state["opencode_mcp_managed"]:
+            return 0
+        # Profile was previously active and is now empty: clean up managed MCP configs.
+        if state["agy_mcp_managed"]:
+            (home / ".gemini" / "config" / "mcp_config.json").unlink(missing_ok=True)
+            state["agy_mcp_managed"] = False
+        if state["opencode_mcp_managed"]:
+            opencode_path = home / ".config" / "opencode" / "opencode.json"
+            existing_oc = _validate_existing_opencode(home)
+            if existing_oc is not None and "mcp" in existing_oc:
+                existing_oc.pop("mcp", None)
+                _atomic_write_json(opencode_path, existing_oc, mode=0o600)
+            state["opencode_mcp_managed"] = False
+        _save_state(home, state)
+        print("[personal-profile] cleared previously managed MCP configs (profile directory is now empty)")
         return 0
 
     validated = _validate_profile(profile_dir, home)
@@ -625,7 +669,7 @@ def apply_personal_profile(
         opencode_cfg.setdefault("$schema", DEFAULT_OPENCODE_SCHEMA)
         servers = validated.opencode_mcp_servers or {}
         if servers:
-            opencode_cfg["mcp"] = servers
+            opencode_cfg["mcp"] = {"servers": servers}
             oc_status = f"merged ({len(servers)} server(s))"
         else:
             opencode_cfg.pop("mcp", None)

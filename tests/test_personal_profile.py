@@ -246,7 +246,7 @@ class PersonalProfileTests(unittest.TestCase):
                 "mcpServers": {
                     "google-workspace": {
                         "command": "/usr/local/bin/workspace-mcp",
-                        "args": ["--single-user", "--tools", "gmail", "calendar"],
+                        "args": ["--single-user", "--tools", "gmail", "calendar", "~/.config/personal-mcp"],
                         "env": {
                             "WORKSPACE_MCP_CREDENTIALS_DIR": "~/.config/personal-mcp",
                             "PLAIN": "value",
@@ -262,6 +262,10 @@ class PersonalProfileTests(unittest.TestCase):
         self.assertEqual(_file_mode(agy_path), 0o600)
         data = json.loads(agy_path.read_text(encoding="utf-8"))
         self.assertEqual(
+            data["mcpServers"]["google-workspace"]["args"][-1],
+            str(self.home / ".config" / "personal-mcp"),
+        )
+        self.assertEqual(
             data["mcpServers"]["google-workspace"]["env"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
             str(self.home / ".config" / "personal-mcp"),
         )
@@ -276,9 +280,9 @@ class PersonalProfileTests(unittest.TestCase):
         data = json.loads(agy_path.read_text(encoding="utf-8"))
         self.assertEqual(list(data["mcpServers"].keys()), ["minimal"])
 
-        # Remove host config while keeping another file in profile -> managed file removed
+        # Removing the ONLY file in profile dir (leaving profile empty) still cleans up managed MCP
         (self.profile_dir / "agy" / "mcp_config.json").unlink()
-        _write_json(self.profile_dir / "manifest.json", {"rules": "inherit"})
+        (self.profile_dir / "agy").rmdir()
         self.assertEqual(app.apply_personal_profile(self.profile_dir, self.seed_kit, self.home), 0)
         self.assertFalse(agy_path.exists())
 
@@ -298,13 +302,21 @@ class PersonalProfileTests(unittest.TestCase):
             self.profile_dir / "opencode" / "mcp.json",
             {
                 "mcp": {
-                    "google-workspace": {
-                        "type": "local",
-                        "command": ["/usr/local/bin/workspace-mcp", "--tools", "gmail", "calendar"],
-                        "environment": {
-                            "WORKSPACE_MCP_CREDENTIALS_DIR": "~/.config/personal-mcp",
-                        },
-                        "enabled": True,
+                    "servers": {
+                        "google-workspace": {
+                            "type": "local",
+                            "command": [
+                                "/usr/local/bin/workspace-mcp",
+                                "--tools",
+                                "gmail",
+                                "calendar",
+                                "~/.config/personal-mcp",
+                            ],
+                            "environment": {
+                                "WORKSPACE_MCP_CREDENTIALS_DIR": "~/.config/personal-mcp",
+                            },
+                            "enabled": True,
+                        }
                     }
                 }
             },
@@ -316,11 +328,31 @@ class PersonalProfileTests(unittest.TestCase):
         self.assertEqual(merged["model"], "ollama/qwen3-coder:30b")
         self.assertEqual(merged["provider"]["ollama"]["options"]["baseURL"], "http://egress-proxy:11434/v1")
         self.assertEqual(merged["plugins"], ["/home/jl-personal/github/jl-agent-kit/plugins/session-status"])
-        self.assertNotIn("stale-server", merged["mcp"])
+        self.assertNotIn("stale-server", merged["mcp"]["servers"])
         self.assertEqual(
-            merged["mcp"]["google-workspace"]["environment"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
+            merged["mcp"]["servers"]["google-workspace"]["command"][-1],
             str(self.home / ".config" / "personal-mcp"),
         )
+        self.assertEqual(
+            merged["mcp"]["servers"]["google-workspace"]["environment"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
+            str(self.home / ".config" / "personal-mcp"),
+        )
+
+        # Legacy v1 format {"mcp": {<name>: {...}}} normalizes into canonical v2 mcp.servers
+        _write_json(
+            self.profile_dir / "opencode" / "mcp.json",
+            {
+                "mcp": {
+                    "legacy-server": {
+                        "type": "local",
+                        "command": ["/usr/local/bin/workspace-mcp", "--read-only"],
+                    }
+                }
+            },
+        )
+        self.assertEqual(app.apply_personal_profile(self.profile_dir, self.seed_kit, self.home), 0)
+        merged = json.loads(oc_path.read_text(encoding="utf-8"))
+        self.assertEqual(list(merged["mcp"]["servers"].keys()), ["legacy-server"])
 
         # Direct server-map format (without outer "mcp" key)
         _write_json(
@@ -334,12 +366,12 @@ class PersonalProfileTests(unittest.TestCase):
         )
         self.assertEqual(app.apply_personal_profile(self.profile_dir, self.seed_kit, self.home), 0)
         merged = json.loads(oc_path.read_text(encoding="utf-8"))
-        self.assertEqual(list(merged["mcp"].keys()), ["direct-server"])
+        self.assertEqual(list(merged["mcp"]["servers"].keys()), ["direct-server"])
         self.assertIn("ollama", merged["provider"])
 
-        # Removing host opencode/mcp.json clears managed "mcp" while preserving ollama & plugins
+        # Removing the ONLY file in profile dir clears managed "mcp" while preserving ollama & plugins
         (self.profile_dir / "opencode" / "mcp.json").unlink()
-        _write_json(self.profile_dir / "manifest.json", {"rules": "inherit"})
+        (self.profile_dir / "opencode").rmdir()
         self.assertEqual(app.apply_personal_profile(self.profile_dir, self.seed_kit, self.home), 0)
         merged = json.loads(oc_path.read_text(encoding="utf-8"))
         self.assertNotIn("mcp", merged)
@@ -438,7 +470,11 @@ class PersonalProfileTests(unittest.TestCase):
 
         oc_cfg = json.loads(oc_path.read_text(encoding="utf-8"))
         self.assertEqual(oc_cfg["provider"], {"ollama": {"name": "Ollama Host"}})
-        self.assertIn("google-workspace", oc_cfg["mcp"])
+        self.assertIn("google-workspace", oc_cfg["mcp"]["servers"])
+        self.assertEqual(
+            oc_cfg["mcp"]["servers"]["google-workspace"]["environment"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
+            str(self.home / ".config" / "personal-mcp"),
+        )
 
 
 if __name__ == "__main__":
