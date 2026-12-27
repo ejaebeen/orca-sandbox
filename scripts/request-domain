@@ -60,10 +60,11 @@ from typing import NoReturn
 DEFAULT_API_URL = "http://egress-proxy:3000"
 DEFAULT_PROJECT = "ORCASBX"
 TITLE_PREFIX = "Allow egress domain: "
-# itsaplan project keys: ^[A-Z][A-Z0-9]{0,9}$ (apps/api/src/modules/projects/key.ts)
-PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}$")
+# itsaplan project keys: ^[A-Z][A-Z0-9]{0,9}$ (apps/api/src/modules/projects/key.ts).
+# \Z (not $) so a trailing newline cannot slip past the anchor in .match().
+PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}\Z")
 # Mirrors normalize_and_validate_domain() in scripts/allow-domain.sh
-DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$")
+DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\Z")
 # Column stateTypes that count as "open" for dedupe (everything but done/canceled)
 OPEN_STATE_TYPES = {"backlog", "unstarted", "started"}
 HTTP_TIMEOUT_S = 20
@@ -249,10 +250,13 @@ def main(argv: list[str] | None = None) -> int:
     # Validate everything BEFORE any network call so invalid input never
     # reaches the API (and so a missing key fails fast).
     domain = normalize_and_validate_domain(args.domain)
-    reason = args.reason.strip()
+    # Flatten all whitespace (CR/LF included) so bot-supplied text can never
+    # inject extra "- ..." lines into the ticket description structure that
+    # approve-domain-ticket.sh anchors its scope extraction on.
+    reason = " ".join(args.reason.split())
     if not reason:
         die("--reason cannot be empty.")
-    bot = (args.bot or "").strip()
+    bot = " ".join((args.bot or "").split())
     if not bot:
         try:
             user = getpass.getuser()

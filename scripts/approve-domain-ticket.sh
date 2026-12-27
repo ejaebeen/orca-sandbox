@@ -11,7 +11,8 @@
 #                 "Allow egress domain: <domain>")
 #   --temp        approve as session-only (allow-domain.sh temp)
 #   --permanent   approve as persistent (allow-domain.sh add)
-#   (neither)     use the scope recorded on the ticket ("Squid command:" line),
+#   (neither)     use the scope recorded on the ticket's structured
+#                 "- Squid command:" line (must name the title's domain),
 #                 falling back to persistent (add)
 #
 # Environment overrides:
@@ -41,7 +42,8 @@ approval on the ticket, and moves the ticket to the project's Done column.
 <TICKET-ID>   itsaplan identifier like ORCASBX-7
 --temp        approve as session-only (allow-domain.sh temp)
 --permanent   approve as persistent (allow-domain.sh add)
-(neither)     use the scope recorded on the ticket, else persistent (add)
+(neither)     use the scope recorded on the ticket's "- Squid command:" line,
+              else persistent (add)
 
 Environment:
   ITSAPLAN_API_URL        default: http://localhost:3000
@@ -102,18 +104,37 @@ normalize_and_validate_domain() {
 }
 
 BODY_FILE="$(mktemp "${TMPDIR:-/tmp}/approve-domain-ticket.XXXXXX")"
-trap 'rm -f "$BODY_FILE"' EXIT
+REQ_FILE="$(mktemp "${TMPDIR:-/tmp}/approve-domain-ticket-req.XXXXXX")"
+trap 'rm -f "$BODY_FILE" "$REQ_FILE"' EXIT
 
-# api_call <method> <path> [json-body] -> prints HTTP status code; response body in $BODY_FILE
+# Quote a value as a double-quoted curl --config line value (escapes \ and ")
+cfg_quote() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
+# api_call <method> <path> [json-body] -> prints HTTP status code; response body in $BODY_FILE.
+# All options (including the x-api-key header) go through `curl --config -` on
+# stdin so the secret never appears on curl's command line, where `ps` would
+# briefly expose it while curl runs.
 api_call() {
   local method="$1" path="$2" body="${3:-}"
-  local args=(--silent --show-error --max-time 20 --request "$method"
-              --header "x-api-key: ${ITSAPLAN_API_KEY}"
-              --output "$BODY_FILE" --write-out '%{http_code}')
-  if [[ -n "$body" ]]; then
-    args+=(--header 'Content-Type: application/json' --data "$body")
-  fi
-  curl "${args[@]}" "${ITSAPLAN_API_URL}${path}"
+  local cfg
+  cfg="$(
+    printf 'url = %s\n' "$(cfg_quote "${ITSAPLAN_API_URL}${path}")"
+    printf 'request = %s\n' "$(cfg_quote "$method")"
+    printf 'header = %s\n' "$(cfg_quote "x-api-key: ${ITSAPLAN_API_KEY}")"
+    printf 'output = %s\n' "$(cfg_quote "$BODY_FILE")"
+    printf 'write-out = %s\n' "$(cfg_quote '%{http_code}')"
+    if [[ -n "$body" ]]; then
+      printf '%s' "$body" > "$REQ_FILE"
+      printf 'header = %s\n' "$(cfg_quote 'Content-Type: application/json')"
+      printf 'data = %s\n' "$(cfg_quote "@${REQ_FILE}")"
+    fi
+  )"
+  printf '%s\n' "$cfg" | curl --silent --show-error --max-time 20 --config -
 }
 
 # api_ok <expected-codes-space-separated> <action> <method> <path> [json-body]
@@ -238,7 +259,23 @@ main() {
   elif [[ "$scope_flag" == "permanent" ]]; then
     scope="add"; scope_label="persistent allowlist"
   else
-    scope="$(printf '%s' "$description" | grep -oE 'allow-domain\.sh (add|temp)' | head -n 1 | awk '{print $2}' || true)"
+    # Anchor to the structured "- Squid command:" line written by
+    # scripts/request-domain — never scan free-form text top-to-bottom, so a
+    # bot-supplied --reason cannot override the recorded scope. The CLI
+    # flattens CR/LF in --reason/--bot, so a fake "- Squid command:" line
+    # cannot be injected; require the recorded line to name this ticket's
+    # domain too, and refuse tickets whose recorded command disagrees.
+    local cmd_line recorded_domain
+    cmd_line="$(printf '%s' "$description" \
+      | tr -d '\r' \
+      | grep -E '^- Squid command: \./scripts/allow-domain\.sh (add|temp) ' \
+      | tail -n 1 || true)"
+    scope="$(awk '{print $5}' <<<"$cmd_line")"
+    recorded_domain="$(awk '{print $6}' <<<"$cmd_line")"
+    if [[ -n "$cmd_line" && "$recorded_domain" != "$domain" ]]; then
+      echo "Error: ticket ${ticket_id} records a Squid command for a different domain ('$recorded_domain' vs '$domain' in the title); refusing to approve." >&2
+      exit 1
+    fi
     if [[ "$scope" != "add" && "$scope" != "temp" ]]; then
       scope="add"
     fi

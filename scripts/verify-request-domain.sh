@@ -27,17 +27,19 @@
 #   VERIFY_NOVNC_PORT          Host port for noVNC (default: 16082)
 #   VERIFY_ORCA_SERVE_PORT     Host port for Orca serve (default: 16771)
 #   VERIFY_TASKCHAMPION_PORT   Host port for TaskChampion sync (default: 18081)
-#   ITSAPLAN_API_KEY           itsaplan key (default: resolved from
-#                              ~/.config/opencode/opencode.json, "Bearer " stripped;
-#                              never printed)
+#   ITSAPLAN_API_KEY           itsaplan key (default: resolved from the shell
+#                              environment, else the host .env, else
+#                              ~/.config/opencode/opencode.json; "Bearer "
+#                              stripped; never printed)
 #   ITSAPLAN_EGRESS_PROJECT    Ticket project (default: ORCASBX)
 #
 # Notes:
 # - The live create+dedupe section is skipped with a warning when no itsaplan key
 #   or no host itsaplan API on :3000 is available (same pattern as the Ollama
 #   checks in verify-egress.sh).
-# - The disposable stack's ITSAPLAN_API_KEY comes from the shell environment only;
-#   the host .env and live containers are never touched.
+# - The disposable stack's ITSAPLAN_API_KEY is resolved from the shell
+#   environment, else the host .env (read-only), else OpenCode's MCP config;
+#   live containers are never touched.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -68,26 +70,37 @@ git -C "$WIKI_DIR" init -q
 TMP_CFG="$(mktemp -d)"
 cp -p config/base-domains.txt "$TMP_CFG/base-domains.txt"
 
-# Resolve the itsaplan API key: shell env, else the OpenCode MCP config
-# (mcp.servers.itsaplan.headers.Authorization, "Bearer " prefix stripped).
-# The key is passed to compose through the environment only — never printed.
+# Resolve the itsaplan API key: shell env, else the host .env, else the OpenCode
+# MCP config (mcp.servers.itsaplan.headers.Authorization). A leading "Bearer "
+# prefix is stripped in every case. The key is passed to compose through the
+# environment only — never printed; the host .env is read, never modified.
 resolve_itsaplan_key() {
-  if [[ -n "${ITSAPLAN_API_KEY:-}" ]]; then
-    printf '%s' "$ITSAPLAN_API_KEY"
-    return 0
+  local value="${ITSAPLAN_API_KEY:-}"
+  if [[ -z "$value" && -f "$REPO_ROOT/.env" ]]; then
+    value="$(sed -nE 's/^ITSAPLAN_API_KEY=//p' "$REPO_ROOT/.env" | tail -n 1)"
+    value="${value//$'\r'/}"
+    value="${value#\"}"; value="${value%\"}"
+    value="${value#\'}"; value="${value%\'}"
   fi
-  local cfg="$HOME/.config/opencode/opencode.json"
-  [[ -f "$cfg" ]] || return 0
-  python3 - "$cfg" <<'PYEOF'
+  if [[ -z "$value" ]]; then
+    local cfg="$HOME/.config/opencode/opencode.json"
+    if [[ -f "$cfg" ]]; then
+      value="$(python3 - "$cfg" <<'PYEOF'
 import json, sys
 try:
     value = json.load(open(sys.argv[1]))["mcp"]["servers"]["itsaplan"]["headers"]["Authorization"]
 except Exception:
     value = ""
-if value.lower().startswith("bearer "):
-    value = value[7:]
 print(value.strip())
 PYEOF
+)"
+    fi
+  fi
+  # Strip a "Bearer " prefix so compose and the container always receive the bare key
+  if [[ -n "$value" ]] && printf '%s' "$value" | grep -qiE '^bearer[[:space:]]'; then
+    value="$(printf '%s' "$value" | sed -E 's/^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+//')"
+  fi
+  printf '%s' "$value"
 }
 ITSAPLAN_API_KEY="$(resolve_itsaplan_key)"
 export ITSAPLAN_API_KEY

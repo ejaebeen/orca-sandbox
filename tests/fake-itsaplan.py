@@ -14,8 +14,10 @@ without the live itsaplan, and without touching real tickets:
 
 Every request appends one line to --request-log ("METHOD /path?query" plus a
 compact JSON body for non-GET methods) so tests can assert what the client did
-(and did not) call. Every response requires a non-empty x-api-key header (401
-otherwise), mirroring the real API's auth boundary.
+(and did not) call. Every response requires a non-empty x-api-key header that
+is NOT "Bearer "-prefixed (401 otherwise): the real API expects the bare key,
+so an unstripped prefix must fail here — mirroring the real auth boundary and
+letting tests prove the clients strip the prefix themselves.
 
 Usage:
   fake-itsaplan.py --port-file <path> --request-log <path> [--issues-file <path>]
@@ -178,7 +180,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.rfile.read(int(length))
 
     def _authorized(self) -> bool:
-        return bool((self.headers.get("x-api-key") or "").strip())
+        key = (self.headers.get("x-api-key") or "").strip()
+        if not key:
+            return False
+        # The real API expects a bare key; an Authorization-style "Bearer "
+        # prefix must be stripped by the client, so reject it here.
+        return not re.match(r"^bearer\s", key, re.IGNORECASE)
 
     def _unauthorized(self) -> None:
         self._respond(401, {"error": "Authentication required"})

@@ -179,7 +179,7 @@ request-domain www.example.com --reason "Fetch test page" --temp   # or --perman
 ./scripts/approve-domain-ticket.sh ORCASBX-7 --temp        # or --permanent
 ```
 
-`request-domain` validates the domain with the same syntax rules as `allow-domain.sh` (rejecting raw IPs, `localhost`, and malformed hostnames) *before* any API call, fails fast when `ITSAPLAN_API_KEY` is unset, and records the requesting bot, reason, recommended scope, and the exact `./scripts/allow-domain.sh` command on the ticket. `approve-domain-ticket.sh` resolves `ITSAPLAN_API_URL`/`ITSAPLAN_API_KEY` from the environment or `.env` and defaults to the scope recorded on the ticket.
+`request-domain` validates the domain with the same syntax rules as `allow-domain.sh` (rejecting raw IPs, `localhost`, and malformed hostnames) *before* any API call, fails fast when `ITSAPLAN_API_KEY` is unset, and records the requesting bot, reason, recommended scope, and the exact `./scripts/allow-domain.sh` command on the ticket. `approve-domain-ticket.sh` reads `ITSAPLAN_API_KEY` from the environment or the host `.env`; `ITSAPLAN_API_URL` instead defaults to `http://localhost:3000` (the host-reachable itsaplan API — `request-domain`'s container-only `http://egress-proxy:3000` default is unreachable from the host; override via the environment) and approval defaults to the scope recorded on the ticket.
 
 **Request / approval workflow (manual):**
 1. When an agent or browser task inside `orca-personal` fails with HTTP `403` from Squid, run `./scripts/allow-domain.sh blocked` on the Mac Studio host to inspect the exact denied hostname.

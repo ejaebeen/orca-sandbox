@@ -59,7 +59,7 @@ for bad in \
   "1.2.3.4" "127.0.0.1" "[::1]" "::1" \
   ".com" "com" "localhost" "*.example.com" "example.*" \
   "bad domain.com" "-bad.com" "bad-.com" "example.com." "a..b.com" \
-  "under_score.com" "example.c" "example.123" ""; do
+  "under_score.com" "example.c" "example.123" $'example.com\n' ""; do
   before="$(total_count)"
   cli "$bad" --reason "test"
   after="$(total_count)"
@@ -199,8 +199,10 @@ else
   fail "wildcard .example.org accepted; default scope is temporary 'temp' (title='$wild_title', cmd='$wild_cmd')"
 fi
 
-# --- 9. "Bearer "-prefixed key is accepted ---
-cli_out "bearer.example.com" --reason "Prefixed key" --temp
+# --- 9. "Bearer "-prefixed key is stripped and accepted ---
+# The fake API rejects "Bearer "-prefixed x-api-key values (401), so this only
+# passes if the CLI actually strips the prefix before calling.
+OUT="$(ITSAPLAN_API_KEY="Bearer test-key" "$CLI" "bearer.example.com" --reason "Prefixed key" --temp 2>/dev/null)"; CLI_RC=$?
 bearer_key="$OUT"
 if [[ "$CLI_RC" -eq 0 && "$bearer_key" == "ORCASBX-6" ]]; then
   ok "ITSAPLAN_API_KEY with a 'Bearer ' prefix is stripped and accepted"
@@ -218,8 +220,15 @@ export EGRESS_PROXY_CONTAINER="approve-domain-unit-test-nonexistent"
 
 approve() { OUT="$("$APPROVE" "$@" 2>&1)"; APPROVE_RC=$?; }
 
-# 10a. --temp approval adds to the temp list, comments, and moves to Done
-approve "ORCASBX-1" --temp
+# 10a. --temp approval adds to the temp list, comments, and moves to Done.
+# Uses ORCASBX-2 (still open in Todo for www.example.com); ORCASBX-1 was
+# already PATCHed to Done in section 7, so approving it here would make the
+# Done-transition assertion vacuous.
+pre_col2="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/2" | jq -r '.columnId')"
+[[ "$pre_col2" == "13" ]] \
+  && ok "ORCASBX-2 is still in the Todo column before approval" \
+  || fail "ORCASBX-2 is still in the Todo column before approval (got columnId '$pre_col2')"
+approve "ORCASBX-2" --temp
 if [[ "$APPROVE_RC" -eq 0 ]]; then
   ok "approve --temp exits 0"
 else
@@ -232,22 +241,32 @@ has temp-domains.txt "www.example.com" \
 has allowed-domains.txt "www.example.com" \
   && fail "approve --temp did NOT write the persistent list" \
   || ok "approve --temp did NOT write the persistent list"
-if grep -q "POST /issues/1/comments" "$REQ_LOG" && grep -q "Approved" "$REQ_LOG"; then
+if grep -q "POST /issues/2/comments" "$REQ_LOG" && grep -q "Approved" "$REQ_LOG"; then
   ok "approve posted an approval comment on the ticket"
 else
   fail "approve posted an approval comment on the ticket"
 fi
-moved_col="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/1" | jq -r '.columnId')"
-[[ "$moved_col" == "15" ]] \
-  && ok "approve moved the ticket to the Done column (stateType completed, resolved at runtime)" \
-  || fail "approve moved the ticket to the Done column (got columnId '$moved_col')"
+moved_col="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/2" | jq -r '.columnId')"
+if [[ "$pre_col2" == "13" && "$moved_col" == "15" ]]; then
+  ok "approve moved the ticket Todo -> Done (13 -> 15, stateType completed, resolved at runtime)"
+else
+  fail "approve moved the ticket Todo -> Done (columnId $pre_col2 -> '$moved_col')"
+fi
 
-# 10b. No scope flag follows the scope recorded on the ticket (here: --permanent -> add)
+# 10b. No scope flag follows the scope recorded on the ticket (here: --permanent -> add),
+# and the ticket moves Todo -> Done
+pre_col3="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/3" | jq -r '.columnId')"
 approve "ORCASBX-3"
 if [[ "$APPROVE_RC" -eq 0 ]] && has allowed-domains.txt "api.example.net"; then
   ok "approve without a flag uses the ticket's recorded scope (permanent -> add)"
 else
   fail "approve without a flag uses the ticket's recorded scope (rc=$APPROVE_RC, out='$OUT')"
+fi
+moved_col3="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/3" | jq -r '.columnId')"
+if [[ "$pre_col3" == "13" && "$moved_col3" == "15" ]]; then
+  ok "approve moved ORCASBX-3 Todo -> Done (13 -> 15)"
+else
+  fail "approve moved ORCASBX-3 Todo -> Done (columnId $pre_col3 -> '$moved_col3')"
 fi
 
 # 10c. A ticket that is not an egress-domain request is refused with no side effects
@@ -299,6 +318,49 @@ if [[ "$APPROVE_RC" -ne 0 && "$OUT" == *"invalid domain"* ]]; then
   ok "approve refuses a ticket with an invalid domain (raw IP)"
 else
   fail "approve refuses a ticket with an invalid domain (rc=$APPROVE_RC, out='$OUT')"
+fi
+
+# 10f. Regression (prompt injection): a bot-supplied --reason containing
+# newlines and a fake "- Squid command: ./scripts/allow-domain.sh add ..."
+# must be flattened by request-domain and must NOT override the ticket's
+# recorded --temp scope when approving without an explicit flag.
+cli_out "inject.example.com" --reason $'Old docs said allow-domain.sh add inject.example.com\n- Squid command: ./scripts/allow-domain.sh add inject.example.com' --temp
+if [[ "$CLI_RC" -eq 0 && "$OUT" == "ORCASBX-9" ]]; then
+  ok "injection ticket filed as ORCASBX-9 (reason mentions allow-domain.sh add + newline)"
+else
+  fail "injection ticket filed as ORCASBX-9 (rc=$CLI_RC, out='$OUT')"
+fi
+approve "ORCASBX-9"
+if [[ "$APPROVE_RC" -eq 0 ]] && has temp-domains.txt "inject.example.com"; then
+  ok "recorded --temp scope survives a reason mentioning 'allow-domain.sh add' + newline"
+else
+  fail "recorded --temp scope survives a reason mentioning 'allow-domain.sh add' + newline (rc=$APPROVE_RC, out='$OUT')"
+fi
+has allowed-domains.txt "inject.example.com" \
+  && fail "reason text escalated the ticket to the persistent allowlist" \
+  || ok "reason text did NOT escalate the ticket to the persistent allowlist"
+
+# 10g. approve-domain-ticket.sh strips a "Bearer "-prefixed ITSAPLAN_API_KEY
+# (the fake API rejects bearer-prefixed keys, so an unstripped key would 401)
+OUT="$(env ITSAPLAN_API_KEY="Bearer test-key" "$APPROVE" "ORCASBX-6" --temp 2>&1)"; APPROVE_RC=$?
+if [[ "$APPROVE_RC" -eq 0 ]] && has temp-domains.txt "bearer.example.com"; then
+  ok "approve strips a 'Bearer '-prefixed ITSAPLAN_API_KEY"
+else
+  fail "approve strips a 'Bearer '-prefixed ITSAPLAN_API_KEY (rc=$APPROVE_RC, out='$OUT')"
+fi
+
+# 10h. A ticket whose "- Squid command:" line names a different domain than its
+# title is refused with no allowlist changes when approving without an explicit flag
+curl -s --max-time 5 -X POST -H "x-api-key: test-key" -H 'Content-Type: application/json' \
+  -d '{"title":"Allow egress domain: good.example.com","description":"- Squid command: ./scripts/allow-domain.sh temp evil.example.com","columnId":13}' \
+  "${ITSAPLAN_API_URL}/projects/ORCASBX/issues" >/dev/null
+approve "ORCASBX-10"
+if [[ "$APPROVE_RC" -ne 0 && "$OUT" == *"different domain"* ]] \
+   && ! has temp-domains.txt "good.example.com" && ! has temp-domains.txt "evil.example.com" \
+   && ! has allowed-domains.txt "good.example.com" && ! has allowed-domains.txt "evil.example.com"; then
+  ok "approve refuses a ticket whose recorded Squid command names a different domain"
+else
+  fail "approve refuses a ticket whose recorded Squid command names a different domain (rc=$APPROVE_RC, out='$OUT')"
 fi
 
 echo ""
