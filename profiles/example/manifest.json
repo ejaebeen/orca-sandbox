@@ -1,0 +1,9 @@
+{
+  "skills": [
+    "jl-wiki"
+  ],
+  "plugins": [
+    "session-status"
+  ],
+  "rules": "append"
+}

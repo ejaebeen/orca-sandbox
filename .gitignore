@@ -5,3 +5,5 @@
 config/allowed-domains.txt
 config/temp-domains.txt
 config/.allowlist.tmp.*
+profiles/*
+!profiles/example/
