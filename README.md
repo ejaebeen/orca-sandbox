@@ -57,9 +57,9 @@ Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of 
 - **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`) and read-only `jl-agent-kit` seed—still zero host `~`, `~/.ssh`, `~/.config`, or `~/.task` mounts.
 - **Internal-only network (`personal_internal`):** Both `orca-personal` and `taskchampion-sync` attach exclusively to a Docker `internal: true` network with zero default route to the internet and zero external DNS resolution. Throwaway `orca-sandbox` containers on the default network cannot reach `orca-personal` or `taskchampion-sync`.
 - **Host-enforced domain allowlist (`egress-proxy`):** An unprivileged Squid + TCP forwarding sidecar (`orca-egress-proxy`) bridges `personal_internal` and `personal_external`:
-  - Enforces a 2-tier host-mounted (`:ro`) allowlist: version-controlled `config/base-domains.txt` (`api.telegram.org`, verified `agy`/Google OAuth, and Gmail/Calendar API hostnames) plus gitignored `config/allowed-domains.txt` (persistent) and `config/temp-domains.txt` (session-only).
+  - Enforces a 2-tier host-mounted (`:ro`) allowlist: version-controlled `config/base-domains.txt` (`api.telegram.org`, verified `agy`/Google OAuth, and Gmail/Calendar API hostnames) plus gitignored `config/allowed-domains.txt` (persistent) and `config/temp-domains.txt` (temporary until `clear-temp`/`remove`; survives restarts).
   - Blocks raw IP literals, private/loopback/link-local destinations (SSRF / DNS-rebinding defense), non-443 `CONNECT`, and any non-allowlisted domain with HTTP `403`.
-  - Forwards host-bound ports (`6770` Orca, `6081` noVNC, `8080` TaskChampion) into `personal_internal` and forwards Mac Studio host Ollama (`host.docker.internal:11434`) to `egress-proxy:11434` (`http://egress-proxy:11434/v1`) without exposing the public internet.
+  - Forwards host-bound ports (`6770` Orca, `6081` noVNC, `8080` TaskChampion) into `personal_internal` and reverse-proxies Mac Studio host Ollama (`host.docker.internal:11434`) to `egress-proxy:11434` (`http://egress-proxy:11434/v1`), exposing **only** inference and read-only endpoints (`/api/{tags,show,chat,generate,embed,embeddings,ps,version}`, `/v1/{models,chat/completions,completions,embeddings}`). Model management (`/api/pull`, `/api/push`, `/api/create`, `/api/copy`, `/api/delete`, `/api/blobs`) returns `403` so the agent cannot use host Ollama's internet access to exfiltrate data via a custom registry.
   - Configures `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, `AGENT_BROWSER_PROXY`, and Orca Electron/Chromium `--proxy-server` inside `orca-personal` without affecting the default throwaway `orca-sandbox` profile.
 - **No SQLite over VirtioFS:** `orca-personal` and your Mac desktop keep separate local Taskwarrior SQLite databases and sync end-to-end encrypted via the local `taskchampion-sync` container (`127.0.0.1:8080`, or your Tailscale IP via `BIND_HOST`).
 - **Dedicated agent Google account (recommended):** Do not sign into personal Gmail or personal accounts inside Orca's browser. Create a dedicated agent Google account, share your personal Google Calendar to it, and use Gmail filters on your personal inbox to forward only low-risk categories (appointments, travel, deliveries) to the agent account.
@@ -111,7 +111,7 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 # Remove a domain from persistent and/or temporary allowlists and live-reload Squid
 ./scripts/allow-domain.sh remove example.com
 
-# Clear all temporary session domains and live-reload Squid
+# Clear all temporary domains and live-reload Squid
 ./scripts/allow-domain.sh clear-temp
 
 # List all active domains across base, persistent, and temporary tiers
@@ -124,7 +124,10 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 3. When temporary access is no longer needed, run `./scripts/allow-domain.sh remove <domain>` or `./scripts/allow-domain.sh clear-temp`.
 
 **Caveats & troubleshooting:**
-- **No TLS MITM:** Filtering enforces SNI/CONNECT destination hostnames on ports `443`/`80` without installing a custom root CA. Any domain you add grants full HTTPS access to all paths on that host—avoid permanently allowlisting broad file-hosting, paste, or code-sharing sites.
+- **No TLS MITM:** Squid filters on the `CONNECT` host (HTTPS) and the HTTP `Host` (plain HTTP) on ports `443`/`80`; it does not inspect TLS SNI or install a custom root CA. Any domain you add grants full HTTPS access to all paths on that host—avoid permanently allowlisting broad file-hosting, paste, or code-sharing sites.
+- **Multi-tenant APIs remain exfiltration channels:** An allowlisted API that accepts arbitrary credentials (e.g. `api.telegram.org` with an attacker's bot token, or `generativelanguage.googleapis.com` / `www.googleapis.com` with an attacker's API key) can still carry data out. The allowlist limits *where* traffic goes, not *whose account* receives it.
+- **Temporary domains persist until cleared:** `config/temp-domains.txt` survives `egress-proxy` and host restarts. Run `./scripts/allow-domain.sh clear-temp` when you are done.
+- **Ollama cloud models:** Pull/push are blocked, but a `:cloud` model already present on the host would still forward prompts to ollama.com. Keep host Ollama signed out (`ollama signout`) or remove cloud models if you want inference strictly local.
 - **Direct connections always fail:** Tools that ignore `HTTP_PROXY`/`HTTPS_PROXY` (or attempt raw UDP/TCP/DNS outside `personal_internal`) fail immediately because `orca-personal` has no external route or external DNS.
 - **Ollama & Taskwarrior bypass Squid:** `NO_PROXY` excludes `egress-proxy`, `ollama`, and `taskchampion-sync`. OpenCode discovers Mac Studio Ollama models at `http://egress-proxy:11434/v1` (overridable via `PERSONAL_OLLAMA_BASE_URL`).
 - **Debugging proxy issues:**
@@ -134,6 +137,16 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
   docker exec orca-personal curl -sv https://api.telegram.org -o /dev/null
   docker exec orca-personal curl -sf http://egress-proxy:11434/api/tags | head -c 200
   ```
+
+**Testing the lockdown:**
+```bash
+# Hermetic unit tests for allow-domain.sh (no Docker needed)
+./tests/test_allow_domain.sh
+
+# Live end-to-end acceptance checks in a disposable compose project (torn down automatically).
+# Refuses to run while a real orca-personal stack is up; never touches orca-sandbox.
+./scripts/verify-egress.sh
+```
 
 ### Backing Up `~/jl-wiki`
 

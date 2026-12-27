@@ -32,7 +32,7 @@ services:
       # while atomic host updates to allowed-domains.txt / temp-domains.txt propagate immediately.
       - ./config:/etc/squid/config:ro
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 3128 && nc -z 127.0.0.1 11434"]
+      test: ["CMD-SHELL", "for p in 3128 11434 6080 ${PERSONAL_ORCA_SERVE_PORT:-6770} 8080; do nc -z 127.0.0.1 $$p || exit 1; done"]
       interval: 5s
       timeout: 3s
       retries: 10

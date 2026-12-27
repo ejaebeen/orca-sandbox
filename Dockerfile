@@ -127,7 +127,9 @@ PROXY_SERVER="${ORCA_PROXY_SERVER:-${HTTPS_PROXY:-${HTTP_PROXY:-}}}"
 if [[ -n "$PROXY_SERVER" ]]; then
   ARGS+=("--proxy-server=${PROXY_SERVER}")
   if [[ -n "${NO_PROXY:-}" ]]; then
-    ARGS+=("--proxy-bypass-list=${NO_PROXY//,/;}")
+    BYPASS="${NO_PROXY//,/;}"
+    BYPASS="${BYPASS//::1/[::1]}"
+    ARGS+=("--proxy-bypass-list=${BYPASS}")
   fi
 fi
 exec "$BIN" "${ARGS[@]}" "$@"
@@ -183,17 +185,18 @@ RUN bash -lc 'set -euo pipefail; \
     ORCA_USER_DATA_PATH=/opt/sandbox/orcad-seed /opt/Orca/resources/bin/orca-ide serve --port 16769 --bind 127.0.0.1 --no-pairing >/tmp/orca-seed.log 2>&1 & \
     PID=$!; \
     for _ in $(seq 1 60); do \
-      if [[ -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] && grep -q "16769" /tmp/orca-seed.log 2>/dev/null; then break; fi; \
+      if [[ -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] && grep -q "^Orca server ready" /tmp/orca-seed.log 2>/dev/null; then break; fi; \
       sleep 1; \
     done; \
     kill "$PID" 2>/dev/null || true; \
     wait "$PID" 2>/dev/null || true; \
-    if [[ ! -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]]; then \
+    if [[ ! -d /opt/sandbox/orcad-seed/orcad-artifacts/node ]] || ! grep -q "^Orca server ready" /tmp/orca-seed.log; then \
       echo "Failed to pre-seed Orca orcad-artifacts:" >&2; cat /tmp/orca-seed.log >&2; exit 1; \
     fi; \
     rm -f /tmp/orca-seed.log'
 USER root
 RUN mv /opt/sandbox/orcad-seed/orcad-artifacts /opt/sandbox/orcad-artifacts \
+    && echo "${ORCA_VERSION}" > /opt/sandbox/orcad-artifacts/.orca-version \
     && rm -rf /opt/sandbox/orcad-seed \
     && chown -R root:root /opt/sandbox/orcad-artifacts
 USER sandbox

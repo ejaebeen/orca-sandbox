@@ -293,7 +293,8 @@ cmd_blocked() {
   fi
 
   local raw_denied
-  raw_denied="$(docker exec "$CONTAINER" sh -c 'test -f /var/log/squid/access.log && grep -E "TCP_DENIED/403" /var/log/squid/access.log || true')"
+  # Only scan the most recent log lines so lookups stay fast on long-running sidecars
+  raw_denied="$(docker exec "$CONTAINER" sh -c 'test -f /var/log/squid/access.log && tail -n 20000 /var/log/squid/access.log | grep -E "TCP_DENIED/403" || true')"
 
   if [[ -z "$raw_denied" ]]; then
     echo "No blocked requests recorded in '$CONTAINER:/var/log/squid/access.log'."

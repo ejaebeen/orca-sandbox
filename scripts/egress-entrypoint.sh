@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Sidecar entrypoint: TCP port forwarders (host <-> personal_internal), Ollama HTTP proxy, and Squid egress proxy.
+# If ANY child process exits, the container exits so Docker's restart policy recovers it.
 set -euo pipefail
 
 ORCA_TARGET_HOST="${ORCA_TARGET_HOST:-orca-personal}"
@@ -9,12 +10,8 @@ TASKCHAMPION_TARGET_HOST="${TASKCHAMPION_TARGET_HOST:-taskchampion-sync}"
 TASKCHAMPION_INTERNAL_PORT="${TASKCHAMPION_INTERNAL_PORT:-8080}"
 
 PIDS=()
-SQUID_PID=""
 
 cleanup() {
-  if [[ -n "$SQUID_PID" ]] && kill -0 "$SQUID_PID" 2>/dev/null; then
-    kill -TERM "$SQUID_PID" 2>/dev/null || true
-  fi
   for pid in "${PIDS[@]:-}"; do
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
       kill -TERM "$pid" 2>/dev/null || true
@@ -37,25 +34,19 @@ PIDS+=("$!")
 socat "TCP-LISTEN:${TASKCHAMPION_INTERNAL_PORT},fork,reuseaddr,keepalive" "TCP:${TASKCHAMPION_TARGET_HOST}:${TASKCHAMPION_INTERNAL_PORT}" &
 PIDS+=("$!")
 
-# Reverse-proxy Mac Studio host Ollama into personal_internal (rewrites Host header for Ollama DNS-rebinding check)
+# Reverse-proxy Mac Studio host Ollama (inference/read-only endpoints only) into personal_internal
 nginx -c /etc/nginx/ollama-proxy.conf -g "daemon off;" &
 PIDS+=("$!")
 
 echo "[egress-proxy] Forwarders active (noVNC:${NOVNC_INTERNAL_PORT}, orca:${ORCA_SERVE_PORT}, taskchampion:${TASKCHAMPION_INTERNAL_PORT}, ollama:11434). Starting Squid on :3128..."
 
-# Run Squid in foreground (-N) without daemonizing; squid -k reconfigure reloads it live via PID file
+# Run Squid in foreground (-N); `squid -k reconfigure` reloads it live via its PID file without exiting
 squid -N -f /etc/squid/squid.conf &
-SQUID_PID="$!"
+PIDS+=("$!")
 
-# Wait on Squid (keep waiting if Squid stays alive after a live reconfigure signal)
-while kill -0 "$SQUID_PID" 2>/dev/null; do
-  if wait "$SQUID_PID"; then
-    break
-  else
-    status=$?
-    if kill -0 "$SQUID_PID" 2>/dev/null; then
-      continue
-    fi
-    exit "$status"
-  fi
-done
+# Exit as soon as any child dies (Squid, nginx, or a socat forwarder) so the sidecar is restarted
+set +e
+wait -n "${PIDS[@]}"
+status=$?
+echo "[egress-proxy] A child process exited (status ${status}); shutting down so Docker restarts the sidecar." >&2
+exit "$status"
