@@ -178,8 +178,8 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
   ```bash
   docker logs orca-egress-proxy --tail 50
   ./scripts/allow-domain.sh blocked 50
-  docker exec orca-personal curl -sv https://api.telegram.org -o /dev/null
-  docker exec orca-personal curl -sf http://egress-proxy:11434/api/tags | head -c 200
+  docker exec jl-personal curl -sv https://api.telegram.org -o /dev/null
+  docker exec jl-personal curl -sf http://egress-proxy:11434/api/tags | head -c 200
   ```
 
 **Testing the lockdown:**

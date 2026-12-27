@@ -153,9 +153,12 @@ if [[ "$DRY_RUN" == "0" ]]; then
   TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
   BACKUP_FILE="${BACKUP_DIR}/${VOLUME}_${FROM_USER}-to-${TO_USER}_${TIMESTAMP}.tar.gz"
   echo "[migrate] Creating backup at $BACKUP_FILE ..."
-  if ! docker run --rm --user 1000:1000 --entrypoint tar \
-    -v "${VOLUME}:/vol:ro" "$HELPER_IMAGE" \
-    -czf - -C /vol . > "$BACKUP_FILE"; then
+  if ! (
+    umask 077
+    docker run --rm --user 1000:1000 --entrypoint tar \
+      -v "${VOLUME}:/vol:ro" "$HELPER_IMAGE" \
+      -czf - -C /vol . > "$BACKUP_FILE"
+  ); then
     rm -f "$BACKUP_FILE"
     echo "Error: backup failed; aborting migration before making any edits." >&2
     exit 1
@@ -194,7 +197,7 @@ import sys
 import tempfile
 import time
 
-VOL = "/vol"
+VOL = os.environ.get("MIGRATE_VOL", "/vol")
 FROM_USER = os.environ["MIGRATE_FROM_USER"]
 TO_USER = os.environ["MIGRATE_TO_USER"]
 DRY_RUN = os.environ["MIGRATE_DRY_RUN"] == "1"
@@ -286,9 +289,9 @@ def reconstruct_parts(rows: list[tuple[str, str]]) -> str:
                 root_payload = None
             chunks.append("}" * (depth - common) + ",")
         for seg in path[common:-1]:
-            chunks.append(json.dumps(seg) + ":{")
+            chunks.append(json.dumps(seg, ensure_ascii=False) + ":{")
         if len(path) > 0:
-            chunks.append(json.dumps(path[-1]) + ":")
+            chunks.append(json.dumps(path[-1], ensure_ascii=False) + ":")
         chunks.append(payload)
         prev_path = path
         depth = max(len(path) - 1, 0)
