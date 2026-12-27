@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end verification of the orca-personal profile and egress lockdown (ORCASBX-2 / ORCASBX-4).
+# Live end-to-end verification of the orca-personal profile and egress lockdown (ORCASBX-2 / ORCASBX-3 / ORCASBX-4).
 #
 # Spins up egress-proxy + taskchampion-sync + orca-personal in a DISPOSABLE compose project
 # with non-colliding container names, host ports, and temporary config/wiki directories,
@@ -50,6 +50,21 @@ WIKI_DIR="$(mktemp -d)"
 git -C "$WIKI_DIR" init -q
 TMP_CFG="$(mktemp -d)"
 cp -p config/base-domains.txt "$TMP_CFG/base-domains.txt"
+
+# ORCASBX-3: the plain `task sync` regression check needs sync.server.* in .taskrc, which the
+# entrypoint only writes when TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET are set.
+# Generate throwaway values (UUID-shaped client id + 64-hex-char secret, matching the host .env
+# formats) so the check is hermetic. Real host .env secrets are NEVER injected into the
+# disposable stack (it runs its own ephemeral taskchampion volume); shell-env overrides are
+# honored only when explicitly set by the caller.
+if [[ -z "${TASKCHAMPION_CLIENT_ID:-}" ]]; then
+  _h="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  TASKCHAMPION_CLIENT_ID="${_h:0:8}-${_h:8:4}-4${_h:13:3}-a${_h:17:3}-${_h:20:12}"
+fi
+if [[ -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ]]; then
+  TASKCHAMPION_ENCRYPTION_SECRET="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+fi
+export TASKCHAMPION_CLIENT_ID TASKCHAMPION_ENCRYPTION_SECRET
 
 compose() {
   BIND_HOST=127.0.0.1 \
@@ -172,6 +187,22 @@ check "after 'temp example.com' -> https://example.com 200" is_code 200 https://
 allow_domain clear-temp >/dev/null 2>&1
 check "after 'clear-temp' -> CONNECT 403" connect_denied https://example.com
 check "$PERSONAL_CONTAINER was not restarted" bash -c "[ \"\$(docker inspect -f '{{.State.StartedAt}}' '$PERSONAL_CONTAINER')\" = '$started_before' ]"
+
+echo ""
+echo "--- ORCASBX-3: task sync proxy bypass ---"
+# Taskwarrior's Rust sync client (ureq) ignores NO_PROXY, so with HTTP_PROXY set it would route
+# taskchampion-sync through Squid (TCP_DENIED/403). The entrypoint installs a proxy-stripping
+# wrapper at $HOME/.local/bin/task; verify it wins over /usr/local/bin/task in every shell type,
+# that a plain `task sync` succeeds while the proxy env remains set (no manual unsetting), and
+# that Squid logged zero denials for taskchampion-sync.
+check "HTTP_PROXY still set in container env" P bash -c '[ "$HTTP_PROXY" = "http://egress-proxy:3128" ]'
+check "task resolves to wrapper in login shell" P bash -lc "[ \"\$(command -v task)\" = '/home/${PERSONAL_USER}/.local/bin/task' ]"
+check "task resolves to wrapper in non-login shell" P bash -c "[ \"\$(command -v task)\" = '/home/${PERSONAL_USER}/.local/bin/task' ]"
+check "plain task sync succeeds with proxies set" P bash -lc 'task rc.confirmation=no sync'
+check "Squid access.log present in $PROXY_CONTAINER" docker exec "$PROXY_CONTAINER" test -f /var/log/squid/access.log
+squid_task_denials="$(docker exec "$PROXY_CONTAINER" sh -c 'grep -E "TCP_DENIED/403" /var/log/squid/access.log 2>/dev/null | grep -c "taskchampion-sync" || true')"
+[[ "$squid_task_denials" =~ ^[0-9]+$ ]] || squid_task_denials="n/a"
+check "zero Squid TCP_DENIED/403 for taskchampion-sync (found: ${squid_task_denials})" test "$squid_task_denials" = "0"
 
 echo ""
 echo "--- Hardening ---"
