@@ -274,6 +274,11 @@ cmd_list() {
 }
 
 cmd_blocked() {
+  if [[ $# -gt 1 ]]; then
+    echo "Usage: ./scripts/allow-domain.sh blocked [limit]" >&2
+    exit 1
+  fi
+
   local limit="${1:-30}"
   if [[ ! "$limit" =~ ^[1-9][0-9]*$ ]]; then
     echo "Error: limit must be a positive integer (got '$limit')." >&2

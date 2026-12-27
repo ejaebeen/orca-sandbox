@@ -23,10 +23,10 @@ if [[ -d /seed/jl-agent-kit ]]; then
 fi
 
 # 1b. Seed pre-warmed Orca orcad-artifacts on fresh volumes so `orca-ide serve` works offline
-if [[ -d /opt/sandbox/orcad-artifacts && ! -d "$HOME/.config/orca/orcad-artifacts" ]]; then
+if [[ -d /opt/sandbox/orcad-artifacts && ! -d "$HOME/.config/orca/orcad-artifacts/node" ]]; then
   echo "[sandbox] Seeding pre-warmed Orca runtime artifacts..."
-  mkdir -p "$HOME/.config/orca"
-  cp -a /opt/sandbox/orcad-artifacts "$HOME/.config/orca/orcad-artifacts"
+  mkdir -p "$HOME/.config/orca/orcad-artifacts"
+  cp -R /opt/sandbox/orcad-artifacts/. "$HOME/.config/orca/orcad-artifacts/"
 fi
 
 # 2. Configure OpenCode Ollama provider (auto-discovers models from host.docker.internal:11434)
