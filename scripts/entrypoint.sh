@@ -43,6 +43,12 @@ fi
 # 2. Configure OpenCode Ollama provider (auto-discovers models from host.docker.internal:11434)
 python3 /opt/sandbox/configure-opencode-ollama.py || true
 
+# 2b. Apply host-controlled personal profile overlay (no-op when /seed/personal-profile is absent/empty;
+#     fails fast on malformed JSON or invalid manifest fields before sync.py runs)
+if [[ -f /opt/sandbox/apply-personal-profile.py ]]; then
+  python3 /opt/sandbox/apply-personal-profile.py
+fi
+
 # 3. Sync jl-agent-kit into ~/.agents, OpenCode, agy, and ~/.local/bin/pr-gate
 if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
   echo "[${USER}] Running jl-agent-kit sync.py..."
@@ -108,6 +114,28 @@ if command -v task >/dev/null 2>&1; then
   )
   if [[ -n "${TASKCHAMPION_SYNC_URL:-}" && ( -z "${TASKCHAMPION_CLIENT_ID:-}" || -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ) ]]; then
     echo "[${USER}] Note: set TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET in .env to enable task sync."
+  fi
+  # ORCASBX-3: Taskwarrior 3.x's Rust sync client (ureq) ignores NO_PROXY, so with HTTP_PROXY
+  # set it would route taskchampion-sync through Squid (TCP_DENIED/403). Install an idempotent
+  # proxy-stripping wrapper in ~/.local/bin (first on PATH in every shell type: login, non-login,
+  # and the supervisord tree) so plain `task sync` reaches the internal server directly. Plain
+  # orca-sandbox has no TASKCHAMPION_SYNC_URL, so no wrapper is ever installed there.
+  if [[ -n "${TASKCHAMPION_SYNC_URL:-}" ]] && [[ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" ]]; then
+    if [[ ! -x /usr/local/bin/task ]]; then
+      echo "[${USER}] Error: task binary is not executable at /usr/local/bin/task; skipping the proxy-stripping wrapper install so 'task' keeps resolving to the real binary (ORCASBX-3)." >&2
+    else
+      cat <<'EOF' > "$HOME/.local/bin/task"
+#!/usr/bin/env bash
+# orca-sandbox managed: strip proxy env so Taskwarrior's sync client (ureq,
+# ignores NO_PROXY) reaches the internal taskchampion-sync server directly instead of
+# being routed through Squid (TCP_DENIED/403). See ORCASBX-3.
+# ALL_PROXY/all_proxy are stripped too: ureq honors them when set.
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
+exec /usr/local/bin/task "$@"
+EOF
+      chmod 755 "$HOME/.local/bin/task"
+      echo "[${USER}] Installed proxy-stripping task wrapper at ~/.local/bin/task (ORCASBX-3)."
+    fi
   fi
 fi
 

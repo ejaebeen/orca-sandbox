@@ -118,6 +118,7 @@ services:
       ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
       ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-${BIND_HOST:-127.0.0.1}}
       RESEED_AGENT_KIT: ${RESEED_AGENT_KIT:-0}
+      RESEED_PERSONAL_CREDENTIALS: ${RESEED_PERSONAL_CREDENTIALS:-0}
       JL_WIKI_DIR: /home/${PERSONAL_USER:-jl-personal}/jl-wiki
       SANDBOX_GIT_USER_NAME: ${SANDBOX_GIT_USER_NAME:-${PERSONAL_USER:-jl-personal}}
       SANDBOX_GIT_USER_EMAIL: ${SANDBOX_GIT_USER_EMAIL:-${PERSONAL_USER:-jl-personal}@local}
@@ -135,6 +136,8 @@ services:
     volumes:
       # Read-only seed of jl-agent-kit; copied into the container's own ~/github/jl-agent-kit at startup
       - "${JL_AGENT_KIT_PATH:-../jl-agent-kit}:/seed/jl-agent-kit:ro"
+      # Optional host-controlled personal profile overlay (manifest, MCP configs, rules, initial credential seeds)
+      - "${PERSONAL_PROFILE_DIR:-./profiles/${PERSONAL_USER:-jl-personal}}:/seed/personal-profile:ro"
       # Scoped read-write mount for local-only jl-wiki (never mount host ~, ~/.ssh, or ~/.task)
       - "${JL_WIKI_PATH:-${HOME}/jl-wiki}:/home/${PERSONAL_USER:-jl-personal}/jl-wiki:rw"
       # Isolated persistent home for orca-personal (separate from throwaway orca-sandbox)

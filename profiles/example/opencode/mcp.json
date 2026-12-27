@@ -1,0 +1,21 @@
+{
+  "mcp": {
+    "servers": {
+      "google-workspace": {
+        "type": "local",
+        "command": [
+          "/usr/local/bin/workspace-mcp",
+          "--single-user",
+          "--tools",
+          "gmail",
+          "calendar"
+        ],
+        "environment": {
+          "WORKSPACE_MCP_CREDENTIALS_DIR": "~/.config/personal-mcp",
+          "GOOGLE_CLIENT_SECRET_PATH": "~/.config/personal-mcp/client_secret.json"
+        },
+        "enabled": true
+      }
+    }
+  }
+}
