@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export HOME=/home/sandbox
+USER="${SANDBOX_USER:-$(id -un)}"
+HOME="/home/${USER}"
+export USER HOME SANDBOX_USER="$USER"
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
 export SCREEN_RESOLUTION="${SCREEN_RESOLUTION:-1920x1080x24}"
+export XDG_RUNTIME_DIR="/tmp/runtime-${USER}"
 
-mkdir -p /tmp/runtime-sandbox "$HOME/workspace" "$HOME/github" "$HOME/Desktop" "$HOME/.config/autostart" "$HOME/.vnc"
-chmod 700 /tmp/runtime-sandbox
+mkdir -p "/tmp/runtime-${USER}" "$HOME/workspace" "$HOME/github" "$HOME/Desktop" "$HOME/.config/autostart" "$HOME/.vnc" "$HOME/.local/bin"
+chmod 700 "/tmp/runtime-${USER}"
 
 # 1. Seed jl-agent-kit from read-only host mount (host repo is never writable from container)
 if [[ -d /seed/jl-agent-kit ]]; then
   if [[ ! -d "$HOME/github/jl-agent-kit" || "${RESEED_AGENT_KIT:-0}" == "1" ]]; then
-    echo "[sandbox] Seeding ~/github/jl-agent-kit from read-only host mount..."
+    echo "[${USER}] Seeding ~/github/jl-agent-kit from read-only host mount..."
     mkdir -p "$HOME/github/jl-agent-kit"
     rsync -a --delete \
       --exclude '.venv' \
@@ -30,7 +33,7 @@ if [[ -d "$ORCAD_SEED" ]]; then
   SEED_VER="$(cat "$ORCAD_SEED/.orca-version" 2>/dev/null || true)"
   DEST_VER="$(cat "$ORCAD_DEST/.orca-version" 2>/dev/null || true)"
   if [[ ! -d "$ORCAD_DEST/node" || "$SEED_VER" != "$DEST_VER" ]]; then
-    echo "[sandbox] Seeding pre-warmed Orca runtime artifacts (${SEED_VER:-unknown})..."
+    echo "[${USER}] Seeding pre-warmed Orca runtime artifacts (${SEED_VER:-unknown})..."
     rm -rf "$ORCAD_DEST"
     mkdir -p "$ORCAD_DEST"
     cp -R "$ORCAD_SEED/." "$ORCAD_DEST/"
@@ -42,16 +45,16 @@ python3 /opt/sandbox/configure-opencode-ollama.py || true
 
 # 3. Sync jl-agent-kit into ~/.agents, OpenCode, agy, and ~/.local/bin/pr-gate
 if [[ -f "$HOME/github/jl-agent-kit/scripts/sync.py" ]]; then
-  echo "[sandbox] Running jl-agent-kit sync.py..."
+  echo "[${USER}] Running jl-agent-kit sync.py..."
   UV_ARGS=(run)
   # Egress-locked profiles (orca-personal) cannot reach PyPI; sync.py has no runtime dependencies.
   if [[ -n "${HTTPS_PROXY:-}${ORCA_PROXY_SERVER:-}" ]]; then
     UV_ARGS+=(--offline --no-dev)
   fi
   if command -v uv >/dev/null 2>&1; then
-    (cd "$HOME/github/jl-agent-kit" && uv "${UV_ARGS[@]}" scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+    (cd "$HOME/github/jl-agent-kit" && uv "${UV_ARGS[@]}" scripts/sync.py) || echo "[${USER}] Warning: jl-agent-kit sync.py returned non-zero"
   else
-    (cd "$HOME/github/jl-agent-kit" && python3 scripts/sync.py) || echo "[sandbox] Warning: jl-agent-kit sync.py returned non-zero"
+    (cd "$HOME/github/jl-agent-kit" && python3 scripts/sync.py) || echo "[${USER}] Warning: jl-agent-kit sync.py returned non-zero"
   fi
 fi
 
@@ -62,10 +65,10 @@ if [[ -d "$WIKI_DIR" ]]; then
     git config --global --add safe.directory "$WIKI_DIR"
   fi
   if [[ -z "$(git config --global --get user.name 2>/dev/null || true)" ]]; then
-    git config --global user.name "${SANDBOX_GIT_USER_NAME:-orca-personal}"
+    git config --global user.name "${SANDBOX_GIT_USER_NAME:-${USER}}"
   fi
   if [[ -z "$(git config --global --get user.email 2>/dev/null || true)" ]]; then
-    git config --global user.email "${SANDBOX_GIT_USER_EMAIL:-orca-personal@local}"
+    git config --global user.email "${SANDBOX_GIT_USER_EMAIL:-${USER}@local}"
   fi
 fi
 
@@ -104,7 +107,7 @@ if command -v task >/dev/null 2>&1; then
     mv "$TMP_TASKRC" "$TASKRC"
   )
   if [[ -n "${TASKCHAMPION_SYNC_URL:-}" && ( -z "${TASKCHAMPION_CLIENT_ID:-}" || -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ) ]]; then
-    echo "[sandbox] Note: set TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET in .env to enable task sync."
+    echo "[${USER}] Note: set TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET in .env to enable task sync."
   fi
 fi
 
@@ -142,5 +145,5 @@ exec x11vnc "${ARGS[@]}"
 EOF
 chmod +x "$HOME/.local/bin/start-x11vnc.sh"
 
-echo "[sandbox] Ready. Open http://${BIND_HOST:-127.0.0.1}:${NOVNC_PORT:-6080}/vnc.html"
+echo "[${USER}] Ready. Open http://${BIND_HOST:-127.0.0.1}:${NOVNC_PORT:-6080}/vnc.html"
 exec /usr/bin/supervisord -c /opt/sandbox/supervisord.conf

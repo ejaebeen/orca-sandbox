@@ -49,9 +49,11 @@ Disposable, unprivileged **Ubuntu ARM64** Docker desktop sandbox for safely test
 - **`jl-agent-kit`:** Copied into `~/github/jl-agent-kit` and synced automatically via `uv run scripts/sync.py` (wires `AGENTS.md`, skills, dual plugins, and `pr-gate`).
 - **Taskwarrior `3.6.0`:** Compiled from source in the image so it matches macOS Taskwarrior 3.x (TaskChampion SQLite) instead of Ubuntu 24.04's incompatible 2.6.2 package.
 
-## Personal Assistant Profile (`orca-personal`)
+## Personal Assistant Profile (`orca-personal`, default user `jl-personal`)
 
-Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of personal data, and opt in to `docker-compose.personal.yml` when running your trusted personal assistant (`orca-personal`, port `6770`) with `~/jl-wiki` and local Taskwarrior sync.
+Keep your throwaway playground (`orca-sandbox`, user `sandbox`, port `6769`) completely free of personal data, and opt in to `docker-compose.personal.yml` when running your trusted personal assistant (Compose service `orca-personal`, default Linux user/container/hostname `jl-personal` with home `/home/jl-personal`, port `6770`) with `~/jl-wiki` and local Taskwarrior sync.
+
+Set `PERSONAL_USER` in `.env` (must match `^[a-z][a-z0-9_-]{0,31}$`) to customize the Linux username, `/home/<PERSONAL_USER>`, `container_name`, and `hostname`. The Compose service DNS name remains `orca-personal` so `egress-proxy` routes transparently for any user.
 
 ### Security Boundaries for `orca-personal`
 - **Scoped mount only:** Mounts *only* `~/jl-wiki` (`:rw`) and read-only `jl-agent-kit` seed—still zero host `~`, `~/.ssh`, `~/.config`, or `~/.task` mounts.
@@ -81,15 +83,57 @@ Keep your throwaway playground (`orca-sandbox`, port `6769`) completely free of 
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --build orca-personal taskchampion-sync egress-proxy
    ```
-4. Grab the `orca-personal` pairing link (port `6770`) and add it as a separate environment in `Orca.app`:
+4. Grab the pairing link (port `6770`, container defaults to `jl-personal` via `PERSONAL_USER`) and add it as a separate environment in `Orca.app`:
    ```bash
-   docker exec orca-personal cat /tmp/orca-serve.out.log
+   docker exec jl-personal cat /tmp/orca-serve.out.log
    ```
 5. Verify Taskwarrior sync and egress lockdown from both host and container:
    ```bash
    task sync
-   docker exec orca-personal bash -lc 'git -C ~/jl-wiki status && task sync'
+   docker exec jl-personal bash -lc 'git -C ~/jl-wiki status && task sync'
    ```
+
+### Migrating an Existing `/home/sandbox` Personal Volume
+
+If you previously ran `orca-personal` with the hardcoded `sandbox` user (`/home/sandbox`), migrate the existing persistent volume before starting the `jl-personal` container:
+
+1. Stop the old personal container (keeping its volume intact).
+2. Preview planned changes read-only:
+   ```bash
+   ./scripts/migrate-personal-user.sh --dry-run
+   ```
+3. Run the migration (creates a verified `.tar.gz` backup under `~/.backups/orca-personal-migration` before making any edits):
+   ```bash
+   ./scripts/migrate-personal-user.sh
+   ```
+   - Updates `/home/sandbox` paths in `profile-state.db` (`projectGroups`, `folderWorkspaces`, `settings`, `worktreeMeta`, `worktreeIdentityAliases`, `workspaceSession`, and `automationRuns`), collapsing modified split-part domains into `profile_state_documents`, recomputing SHA-256 `content_hash` values, and aligning `profile_state_meta.revision`.
+   - Preserves `.orca/orcad-secret-store-<hash>.json` with `0600` permissions (Orca derives `<hash>` from `/etc/machine-id` or `"no-machine-id"` -> `cde918bd54e15d74`, not `$HOME`, so Telegram `bots.enc` stays decryptable; defensive path-hash renaming is also handled if ever present).
+   - Verifies `.orca/telegram/bots.enc`, `.config/orca/orca-devices.json`, and `.config/orca/orca-e2ee-keypair.json` remain byte-for-byte unchanged, retargets symlinks, and updates dotfiles/CLI wrappers.
+4. Start the updated personal profile:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --build orca-personal
+   ```
+
+*(Use `--volume <name> --from-user <old> --to-user <new>` to migrate any other personal volume.)*
+
+### Running Additional Personal Users (Multi-Instance)
+
+Run additional isolated personal profiles side-by-side by overriding the Compose project name, `PERSONAL_USER`, container names, host ports, and wiki path:
+
+```bash
+COMPOSE_PROJECT_NAME=alex-personal \
+PERSONAL_USER=alex-personal \
+EGRESS_PROXY_CONTAINER=alex-egress-proxy \
+TASKCHAMPION_CONTAINER=alex-taskchampion-sync \
+PERSONAL_NOVNC_PORT=6082 \
+PERSONAL_ORCA_SERVE_PORT=6771 \
+TASKCHAMPION_PORT=8081 \
+JL_WIKI_PATH="$HOME/alex-wiki" \
+EGRESS_CONFIG_DIR="$PWD/config" \
+  docker compose -f docker-compose.yml -f docker-compose.personal.yml up -d --build orca-personal taskchampion-sync egress-proxy
+```
+
+Pass `EGRESS_PROXY_CONTAINER=alex-egress-proxy` when managing that instance's allowlist with `./scripts/allow-domain.sh`.
 
 ### Managing Egress Domains (`scripts/allow-domain.sh`)
 
@@ -134,8 +178,8 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
   ```bash
   docker logs orca-egress-proxy --tail 50
   ./scripts/allow-domain.sh blocked 50
-  docker exec orca-personal curl -sv https://api.telegram.org -o /dev/null
-  docker exec orca-personal curl -sf http://egress-proxy:11434/api/tags | head -c 200
+  docker exec jl-personal curl -sv https://api.telegram.org -o /dev/null
+  docker exec jl-personal curl -sf http://egress-proxy:11434/api/tags | head -c 200
   ```
 
 **Testing the lockdown:**
@@ -144,8 +188,11 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 ./tests/test_allow_domain.sh
 
 # Live end-to-end acceptance checks in a disposable compose project (torn down automatically).
-# Refuses to run while a real orca-personal stack is up; never touches orca-sandbox.
+# Uses non-colliding container names, host ports, and a temp config dir so it can run safely
+# alongside live running orca-sandbox / orca-personal / jl-personal stacks.
 ./scripts/verify-egress.sh
+# Or verify a custom username:
+PERSONAL_USER=test-personal VERIFY_PROJECT=orca-test-verify ./scripts/verify-egress.sh
 ```
 
 ### Backing Up `~/jl-wiki`

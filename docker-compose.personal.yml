@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.egress-proxy
-    container_name: orca-egress-proxy
+    container_name: ${EGRESS_PROXY_CONTAINER:-orca-egress-proxy}
     hostname: egress-proxy
     restart: unless-stopped
     init: true
@@ -30,7 +30,7 @@ services:
     volumes:
       # Mount host ./config read-only so egress-proxy (and orca-personal) can never edit allowlists,
       # while atomic host updates to allowed-domains.txt / temp-domains.txt propagate immediately.
-      - ./config:/etc/squid/config:ro
+      - ${EGRESS_CONFIG_DIR:-./config}:/etc/squid/config:ro
     healthcheck:
       test: ["CMD-SHELL", "for p in 3128 11434 6080 ${PERSONAL_ORCA_SERVE_PORT:-6770} 8080; do nc -z 127.0.0.1 $$p || exit 1; done"]
       interval: 5s
@@ -40,7 +40,7 @@ services:
 
   taskchampion-sync:
     image: ghcr.io/gothenburgbitfactory/taskchampion-sync-server:${TASKCHAMPION_SERVER_VERSION:-latest}
-    container_name: orca-taskchampion-sync
+    container_name: ${TASKCHAMPION_CONTAINER:-orca-taskchampion-sync}
     hostname: taskchampion-sync
     restart: unless-stopped
     # Run directly as the unprivileged taskchampion user so cap_drop: [ALL] works without su-exec/chown
@@ -76,8 +76,9 @@ services:
       args:
         ORCA_VERSION: ${ORCA_VERSION:-1.4.319}
         TASKWARRIOR_VERSION: ${TASKWARRIOR_VERSION:-3.6.0}
-    container_name: orca-personal
-    hostname: orca-personal
+        SANDBOX_USER: ${PERSONAL_USER:-jl-personal}
+    container_name: ${PERSONAL_CONTAINER_NAME:-${PERSONAL_USER:-jl-personal}}
+    hostname: ${PERSONAL_USER:-jl-personal}
     restart: unless-stopped
     depends_on:
       egress-proxy:
@@ -107,19 +108,19 @@ services:
       HTTPS_PROXY: http://egress-proxy:3128
       http_proxy: http://egress-proxy:3128
       https_proxy: http://egress-proxy:3128
-      NO_PROXY: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
-      no_proxy: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
+      NO_PROXY: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal,${PERSONAL_USER:-jl-personal}
+      no_proxy: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal,${PERSONAL_USER:-jl-personal}
       ORCA_PROXY_SERVER: http://egress-proxy:3128
       AGENT_BROWSER_PROXY: http://egress-proxy:3128
-      AGENT_BROWSER_PROXY_BYPASS: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal
+      AGENT_BROWSER_PROXY_BYPASS: localhost,127.0.0.1,::1,egress-proxy,ollama,host.docker.internal,taskchampion-sync,orca-personal,${PERSONAL_USER:-jl-personal}
       AUTOSTART_ORCA: ${AUTOSTART_ORCA:-0}
       ORCA_SERVE: ${ORCA_SERVE:-1}
       ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
       ORCA_PAIRING_ADDRESS: ${ORCA_PAIRING_ADDRESS:-${BIND_HOST:-127.0.0.1}}
       RESEED_AGENT_KIT: ${RESEED_AGENT_KIT:-0}
-      JL_WIKI_DIR: /home/sandbox/jl-wiki
-      SANDBOX_GIT_USER_NAME: ${SANDBOX_GIT_USER_NAME:-orca-personal}
-      SANDBOX_GIT_USER_EMAIL: ${SANDBOX_GIT_USER_EMAIL:-orca-personal@local}
+      JL_WIKI_DIR: /home/${PERSONAL_USER:-jl-personal}/jl-wiki
+      SANDBOX_GIT_USER_NAME: ${SANDBOX_GIT_USER_NAME:-${PERSONAL_USER:-jl-personal}}
+      SANDBOX_GIT_USER_EMAIL: ${SANDBOX_GIT_USER_EMAIL:-${PERSONAL_USER:-jl-personal}@local}
       TASKCHAMPION_SYNC_URL: ${TASKCHAMPION_SYNC_URL:-http://taskchampion-sync:8080}
       TASKCHAMPION_CLIENT_ID: ${TASKCHAMPION_CLIENT_ID:-}
       TASKCHAMPION_ENCRYPTION_SECRET: ${TASKCHAMPION_ENCRYPTION_SECRET:-}
@@ -128,9 +129,9 @@ services:
       # Read-only seed of jl-agent-kit; copied into the container's own ~/github/jl-agent-kit at startup
       - "${JL_AGENT_KIT_PATH:-../jl-agent-kit}:/seed/jl-agent-kit:ro"
       # Scoped read-write mount for local-only jl-wiki (never mount host ~, ~/.ssh, or ~/.task)
-      - "${JL_WIKI_PATH:-${HOME}/jl-wiki}:/home/sandbox/jl-wiki:rw"
+      - "${JL_WIKI_PATH:-${HOME}/jl-wiki}:/home/${PERSONAL_USER:-jl-personal}/jl-wiki:rw"
       # Isolated persistent home for orca-personal (separate from throwaway orca-sandbox)
-      - orca_personal_home:/home/sandbox
+      - orca_personal_home:/home/${PERSONAL_USER:-jl-personal}
 
 networks:
   # Strictly internal network: zero default gateway to internet, zero external DNS
