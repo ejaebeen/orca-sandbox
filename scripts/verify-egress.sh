@@ -53,25 +53,16 @@ cp -p config/base-domains.txt "$TMP_CFG/base-domains.txt"
 
 # ORCASBX-3: the plain `task sync` regression check needs sync.server.* in .taskrc, which the
 # entrypoint only writes when TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET are set.
-# Resolve them from the shell env, else the host .env (compose auto-loads it in a full checkout),
-# else generate throwaway values (UUID-shaped client id + 64-hex-char secret, matching the host
-# .env formats) so the check is hermetic and also works in worktrees that have no .env.
-read_env_value() {
-  local key="$1" value=""
-  if [[ -f "$REPO_ROOT/.env" ]]; then
-    value="$(sed -nE "s/^${key}=//p" "$REPO_ROOT/.env" | tail -n 1)"
-    value="${value//$'\r'/}"
-    value="${value#\"}"; value="${value%\"}"
-    value="${value#\'}"; value="${value%\'}"
-  fi
-  printf '%s' "$value"
-}
-TASKCHAMPION_CLIENT_ID="${TASKCHAMPION_CLIENT_ID:-$(read_env_value TASKCHAMPION_CLIENT_ID)}"
-TASKCHAMPION_ENCRYPTION_SECRET="${TASKCHAMPION_ENCRYPTION_SECRET:-$(read_env_value TASKCHAMPION_ENCRYPTION_SECRET)}"
-if [[ -z "$TASKCHAMPION_CLIENT_ID" || -z "$TASKCHAMPION_ENCRYPTION_SECRET" ]]; then
+# Generate throwaway values (UUID-shaped client id + 64-hex-char secret, matching the host .env
+# formats) so the check is hermetic. Real host .env secrets are NEVER injected into the
+# disposable stack (it runs its own ephemeral taskchampion volume); shell-env overrides are
+# honored only when explicitly set by the caller.
+if [[ -z "${TASKCHAMPION_CLIENT_ID:-}" ]]; then
   _h="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-  [[ -n "$TASKCHAMPION_CLIENT_ID" ]] || TASKCHAMPION_CLIENT_ID="${_h:0:8}-${_h:8:4}-4${_h:13:3}-a${_h:17:3}-${_h:20:12}"
-  [[ -n "$TASKCHAMPION_ENCRYPTION_SECRET" ]] || TASKCHAMPION_ENCRYPTION_SECRET="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+  TASKCHAMPION_CLIENT_ID="${_h:0:8}-${_h:8:4}-4${_h:13:3}-a${_h:17:3}-${_h:20:12}"
+fi
+if [[ -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ]]; then
+  TASKCHAMPION_ENCRYPTION_SECRET="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
 fi
 export TASKCHAMPION_CLIENT_ID TASKCHAMPION_ENCRYPTION_SECRET
 

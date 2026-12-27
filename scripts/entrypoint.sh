@@ -115,16 +115,21 @@ if command -v task >/dev/null 2>&1; then
   # and the supervisord tree) so plain `task sync` reaches the internal server directly. Plain
   # orca-sandbox has no TASKCHAMPION_SYNC_URL, so no wrapper is ever installed there.
   if [[ -n "${TASKCHAMPION_SYNC_URL:-}" ]] && [[ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" ]]; then
-    cat <<'EOF' > "$HOME/.local/bin/task"
+    if [[ ! -x /usr/local/bin/task ]]; then
+      echo "[${USER}] Error: task binary is not executable at /usr/local/bin/task; skipping the proxy-stripping wrapper install so 'task' keeps resolving to the real binary (ORCASBX-3)." >&2
+    else
+      cat <<'EOF' > "$HOME/.local/bin/task"
 #!/usr/bin/env bash
-# orca-sandbox managed: strip HTTP(S) proxy env so Taskwarrior's sync client (ureq,
+# orca-sandbox managed: strip proxy env so Taskwarrior's sync client (ureq,
 # ignores NO_PROXY) reaches the internal taskchampion-sync server directly instead of
 # being routed through Squid (TCP_DENIED/403). See ORCASBX-3.
-unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+# ALL_PROXY/all_proxy are stripped too: ureq honors them when set.
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy ALL_PROXY all_proxy
 exec /usr/local/bin/task "$@"
 EOF
-    chmod 755 "$HOME/.local/bin/task"
-    echo "[${USER}] Installed proxy-stripping task wrapper at ~/.local/bin/task (ORCASBX-3)."
+      chmod 755 "$HOME/.local/bin/task"
+      echo "[${USER}] Installed proxy-stripping task wrapper at ~/.local/bin/task (ORCASBX-3)."
+    fi
   fi
 fi
 
