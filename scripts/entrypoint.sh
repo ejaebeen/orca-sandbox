@@ -109,6 +109,23 @@ if command -v task >/dev/null 2>&1; then
   if [[ -n "${TASKCHAMPION_SYNC_URL:-}" && ( -z "${TASKCHAMPION_CLIENT_ID:-}" || -z "${TASKCHAMPION_ENCRYPTION_SECRET:-}" ) ]]; then
     echo "[${USER}] Note: set TASKCHAMPION_CLIENT_ID and TASKCHAMPION_ENCRYPTION_SECRET in .env to enable task sync."
   fi
+  # ORCASBX-3: Taskwarrior 3.x's Rust sync client (ureq) ignores NO_PROXY, so with HTTP_PROXY
+  # set it would route taskchampion-sync through Squid (TCP_DENIED/403). Install an idempotent
+  # proxy-stripping wrapper in ~/.local/bin (first on PATH in every shell type: login, non-login,
+  # and the supervisord tree) so plain `task sync` reaches the internal server directly. Plain
+  # orca-sandbox has no TASKCHAMPION_SYNC_URL, so no wrapper is ever installed there.
+  if [[ -n "${TASKCHAMPION_SYNC_URL:-}" ]] && [[ -n "${HTTP_PROXY:-}${HTTPS_PROXY:-}${http_proxy:-}${https_proxy:-}" ]]; then
+    cat <<'EOF' > "$HOME/.local/bin/task"
+#!/usr/bin/env bash
+# orca-sandbox managed: strip HTTP(S) proxy env so Taskwarrior's sync client (ureq,
+# ignores NO_PROXY) reaches the internal taskchampion-sync server directly instead of
+# being routed through Squid (TCP_DENIED/403). See ORCASBX-3.
+unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy
+exec /usr/local/bin/task "$@"
+EOF
+    chmod 755 "$HOME/.local/bin/task"
+    echo "[${USER}] Installed proxy-stripping task wrapper at ~/.local/bin/task (ORCASBX-3)."
+  fi
 fi
 
 # 6. Create Orca desktop shortcut and optional autostart entry
