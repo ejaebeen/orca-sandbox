@@ -368,6 +368,32 @@ else
   fail "approve refuses a ticket whose recorded Squid command names a different domain (rc=$APPROVE_RC, out='$OUT')"
 fi
 
+# 10i. Least-privilege fallback: a ticket without a "- Squid command:" line
+# approved without --temp/--permanent defaults to session-only (temp), not add
+curl -s --max-time 5 -X POST -H "x-api-key: test-key" -H 'Content-Type: application/json' \
+  -d '{"title":"Allow egress domain: manual.example.com","description":"Manually filed request without a Squid command line","columnId":13}' \
+  "${ITSAPLAN_API_URL}/projects/ORCASBX/issues" >/dev/null
+approve "ORCASBX-11"
+if [[ "$APPROVE_RC" -eq 0 ]] && has temp-domains.txt "manual.example.com" && ! has allowed-domains.txt "manual.example.com"; then
+  ok "approve without flag falls back to session-only (temp) when ticket has no Squid command line"
+else
+  fail "approve without flag falls back to session-only (temp) when ticket has no Squid command line (rc=$APPROVE_RC, out='$OUT')"
+fi
+moved_col11="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/11" | jq -r '.columnId')"
+[[ "$moved_col11" == "15" ]] \
+  && ok "approve moved ORCASBX-11 Todo -> Done (13 -> 15)" \
+  || fail "approve moved ORCASBX-11 Todo -> Done (got columnId '$moved_col11')"
+
+# 10j. A whitespace-only or bare "Bearer   " ITSAPLAN_API_KEY fails fast pre-flight (no HTTP call)
+before_total="$(total_count)"
+OUT="$(env ITSAPLAN_API_KEY="Bearer   " "$APPROVE" "ORCASBX-4" --temp 2>&1)"; rc_bearer_empty=$?
+after_total="$(total_count)"
+if [[ "$rc_bearer_empty" -ne 0 && "$before_total" == "$after_total" && "$OUT" == *"ITSAPLAN_API_KEY"* ]]; then
+  ok "approve fails fast on 'Bearer   ' empty key before any HTTP call"
+else
+  fail "approve fails fast on 'Bearer   ' empty key before any HTTP call (rc=$rc_bearer_empty, log $before_total->$after_total, out='$OUT')"
+fi
+
 echo ""
 echo "passed=$PASS failed=$FAIL"
 [[ "$FAIL" -eq 0 ]]

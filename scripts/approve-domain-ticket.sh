@@ -13,7 +13,7 @@
 #   --permanent   approve as persistent (allow-domain.sh add)
 #   (neither)     use the scope recorded on the ticket's structured
 #                 "- Squid command:" line (must name the title's domain),
-#                 falling back to persistent (add)
+#                 falling back to session-only (temp)
 #
 # Environment overrides:
 #   ITSAPLAN_API_URL        itsaplan API base URL (default: http://localhost:3000)
@@ -43,7 +43,7 @@ approval on the ticket, and moves the ticket to the project's Done column.
 --temp        approve as session-only (allow-domain.sh temp)
 --permanent   approve as persistent (allow-domain.sh add)
 (neither)     use the scope recorded on the ticket's "- Squid command:" line,
-              else persistent (add)
+              else session-only (temp)
 
 Environment:
   ITSAPLAN_API_URL        default: http://localhost:3000
@@ -219,13 +219,16 @@ main() {
   done
 
   ITSAPLAN_API_KEY="${ITSAPLAN_API_KEY:-$(read_env_value ITSAPLAN_API_KEY)}"
+  # Trim leading/trailing whitespace and accept a "Bearer "-prefixed value;
+  # the REST API expects the bare key. Check non-empty AFTER stripping so
+  # whitespace-only or "Bearer   " fails fast before any HTTP call.
+  ITSAPLAN_API_KEY="$(printf '%s' "$ITSAPLAN_API_KEY" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  if printf '%s' "$ITSAPLAN_API_KEY" | grep -qiE '^bearer([[:space:]]|$)'; then
+    ITSAPLAN_API_KEY="$(printf '%s' "$ITSAPLAN_API_KEY" | sed -E 's/^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]*//')"
+  fi
   if [[ -z "$ITSAPLAN_API_KEY" ]]; then
     echo "Error: ITSAPLAN_API_KEY is not set. Export it or add it to .env before approving tickets." >&2
     exit 1
-  fi
-  # Accept a "Bearer "-prefixed value; the REST API expects the bare key
-  if printf '%s' "$ITSAPLAN_API_KEY" | grep -qiE '^bearer[[:space:]]'; then
-    ITSAPLAN_API_KEY="$(printf '%s' "$ITSAPLAN_API_KEY" | sed -E 's/^[Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+//')"
   fi
 
   # 1. Fetch the ticket by project key + sequence number
@@ -255,7 +258,7 @@ main() {
     exit 1
   fi
 
-  # 3. Resolve scope: explicit flag, else the scope recorded on the ticket, else add
+  # 3. Resolve scope: explicit flag, else the scope recorded on the ticket, else temp (least-privilege)
   local scope scope_label
   if [[ "$scope_flag" == "temp" ]]; then
     scope="temp"; scope_label="session-only allowlist"
@@ -280,7 +283,7 @@ main() {
       exit 1
     fi
     if [[ "$scope" != "add" && "$scope" != "temp" ]]; then
-      scope="add"
+      scope="temp"
     fi
     if [[ "$scope" == "add" ]]; then scope_label="persistent allowlist"; else scope_label="session-only allowlist"; fi
   fi

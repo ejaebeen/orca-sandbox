@@ -69,6 +69,7 @@ WIKI_DIR="$(mktemp -d)"
 git -C "$WIKI_DIR" init -q
 TMP_CFG="$(mktemp -d)"
 cp -p config/base-domains.txt "$TMP_CFG/base-domains.txt"
+TMP_PROFILE="$(mktemp -d)"
 
 # Resolve the itsaplan API key: shell env, else the host .env, else the OpenCode
 # MCP config (mcp.servers.itsaplan.headers.Authorization). A leading "Bearer "
@@ -116,6 +117,7 @@ compose() {
   PERSONAL_ORCA_SERVE_PORT="$ORCA_PORT" \
   TASKCHAMPION_PORT="$TASK_PORT" \
   JL_WIKI_PATH="$WIKI_DIR" \
+  PERSONAL_PROFILE_DIR="$TMP_PROFILE" \
   ITSAPLAN_API_KEY="${ITSAPLAN_API_KEY:-}" \
   ITSAPLAN_EGRESS_PROJECT="$ITSAPLAN_PROJECT" \
     docker compose -p "$PROJECT" -f docker-compose.yml -f docker-compose.personal.yml "$@"
@@ -124,10 +126,10 @@ compose() {
 teardown() {
   if [[ "$KEEP" == "0" ]]; then
     compose down -v --rmi local >/dev/null 2>&1 || true
-    rm -rf "$WIKI_DIR" "$TMP_CFG"
+    rm -rf "$WIKI_DIR" "$TMP_CFG" "$TMP_PROFILE"
   else
     echo "Stack left running (project '$PROJECT', user '$PERSONAL_USER', config '$TMP_CFG')."
-    echo "Tear down with: PERSONAL_USER=$PERSONAL_USER PERSONAL_CONTAINER_NAME=$PERSONAL_CONTAINER EGRESS_PROXY_CONTAINER=$PROXY_CONTAINER TASKCHAMPION_CONTAINER=$TASK_CONTAINER EGRESS_CONFIG_DIR=$TMP_CFG PERSONAL_NOVNC_PORT=$NOVNC_PORT PERSONAL_ORCA_SERVE_PORT=$ORCA_PORT TASKCHAMPION_PORT=$TASK_PORT docker compose -p $PROJECT -f docker-compose.yml -f docker-compose.personal.yml down -v --rmi local && rm -rf $WIKI_DIR $TMP_CFG"
+    echo "Tear down with: PERSONAL_USER=$PERSONAL_USER PERSONAL_CONTAINER_NAME=$PERSONAL_CONTAINER EGRESS_PROXY_CONTAINER=$PROXY_CONTAINER TASKCHAMPION_CONTAINER=$TASK_CONTAINER EGRESS_CONFIG_DIR=$TMP_CFG PERSONAL_PROFILE_DIR=$TMP_PROFILE PERSONAL_NOVNC_PORT=$NOVNC_PORT PERSONAL_ORCA_SERVE_PORT=$ORCA_PORT TASKCHAMPION_PORT=$TASK_PORT docker compose -p $PROJECT -f docker-compose.yml -f docker-compose.personal.yml down -v --rmi local && rm -rf $WIKI_DIR $TMP_CFG $TMP_PROFILE"
   fi
 }
 trap teardown EXIT
