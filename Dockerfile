@@ -142,17 +142,19 @@ RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' > /etc/profi
 # Install uv system-wide so it persists regardless of user home volume state
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
-# Pre-install workspace-mcp outside /home/${SANDBOX_USER} so it persists across home
-# volume resets and runs 100% offline over stdio inside Squid-locked containers.
+# Pre-install workspace-mcp (with PySocks so httplib2 honors HTTP_PROXY/HTTPS_PROXY)
+# outside /home/${SANDBOX_USER} so it persists across home volume resets and runs 100%
+# offline over stdio inside Squid-locked containers.
 RUN mkdir -p /opt/uv-tools /opt/uv-python \
     && UV_TOOL_DIR=/opt/uv-tools \
        UV_TOOL_BIN_DIR=/usr/local/bin \
        UV_PYTHON_INSTALL_DIR=/opt/uv-python \
        UV_CACHE_DIR=/tmp/uv-cache \
-       uv tool install workspace-mcp \
+       uv tool install --with pysocks workspace-mcp \
     && rm -rf /tmp/uv-cache \
     && chmod -R a+rX /opt/uv-tools /opt/uv-python \
-    && chmod a+rx /usr/local/bin/workspace-mcp
+    && chmod a+rx /usr/local/bin/workspace-mcp \
+    && /opt/uv-tools/workspace-mcp/bin/python -c "import httplib2; assert httplib2.socks is not None"
 
 # Install compiled Taskwarrior 3.x binary and rc themes matching macOS TaskChampion SQLite format
 COPY --from=taskwarrior-builder /opt/taskwarrior/usr/local/bin/task /usr/local/bin/task
@@ -230,8 +232,9 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 # Ensure bashrc loads user tool paths
 RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> "$HOME/.bashrc"
 
-# Verify pre-installed workspace-mcp is executable by the unprivileged runtime user offline
-RUN /usr/local/bin/workspace-mcp --help >/dev/null
+# Verify pre-installed workspace-mcp and PySocks are usable by the unprivileged runtime user offline
+RUN /usr/local/bin/workspace-mcp --help >/dev/null \
+    && /opt/uv-tools/workspace-mcp/bin/python -c "import httplib2; assert httplib2.socks is not None"
 
 EXPOSE 6080 6769
 

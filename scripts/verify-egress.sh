@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Live end-to-end verification of the orca-personal profile and egress lockdown (ORCASBX-2 / ORCASBX-3 / ORCASBX-4).
+# Live end-to-end verification of the orca-personal profile and egress lockdown (ORCASBX-2 / ORCASBX-3 / ORCASBX-4 / ORCASBX-8).
 #
 # Spins up egress-proxy + taskchampion-sync + orca-personal in a DISPOSABLE compose project
 # with non-colliding container names, host ports, and temporary config/wiki directories,
@@ -203,6 +203,26 @@ check "Squid access.log present in $PROXY_CONTAINER" docker exec "$PROXY_CONTAIN
 squid_task_denials="$(docker exec "$PROXY_CONTAINER" sh -c 'grep -E "TCP_DENIED/403" /var/log/squid/access.log 2>/dev/null | grep -c "taskchampion-sync" || true')"
 [[ "$squid_task_denials" =~ ^[0-9]+$ ]] || squid_task_denials="n/a"
 check "zero Squid TCP_DENIED/403 for taskchampion-sync (found: ${squid_task_denials})" test "$squid_task_denials" = "0"
+
+echo ""
+echo "--- ORCASBX-8: workspace-mcp httplib2 proxy support ---"
+check "workspace-mcp httplib2.socks is not None" \
+  P /opt/uv-tools/workspace-mcp/bin/python -c 'import httplib2; assert httplib2.socks is not None'
+check "workspace-mcp httplib2 reaches allowlisted Google discovery endpoint (200)" \
+  P /opt/uv-tools/workspace-mcp/bin/python -c 'import httplib2; r, _ = httplib2.Http(timeout=15).request("https://www.googleapis.com/discovery/v1/apis/oauth2/v2/rest"); assert r.status == 200, r.status'
+denied_before="$(docker exec "$PROXY_CONTAINER" sh -c 'grep -E "TCP_DENIED/403" /var/log/squid/access.log 2>/dev/null | grep -c "example\.com:443" || true')"
+[[ "$denied_before" =~ ^[0-9]+$ ]] || denied_before=0
+check "workspace-mcp httplib2 https://example.com rejected by Squid (403)" \
+  P /opt/uv-tools/workspace-mcp/bin/python -c 'import sys, httplib2
+try:
+    r, _ = httplib2.Http(timeout=15).request("https://example.com")
+except httplib2.socks.ProxyError as e:
+    sys.exit(0 if "403" in str(e) else 1)
+sys.exit(0 if r.status == 403 else 1)'
+denied_after="$(docker exec "$PROXY_CONTAINER" sh -c 'grep -E "TCP_DENIED/403" /var/log/squid/access.log 2>/dev/null | grep -c "example\.com:443" || true')"
+[[ "$denied_after" =~ ^[0-9]+$ ]] || denied_after=0
+check "Squid logged TCP_DENIED/403 for workspace-mcp httplib2 example.com (${denied_before} -> ${denied_after})" \
+  test "$denied_after" -gt "$denied_before"
 
 echo ""
 echo "--- Hardening ---"
