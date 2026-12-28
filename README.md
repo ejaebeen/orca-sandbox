@@ -49,6 +49,23 @@ Disposable, unprivileged **Ubuntu ARM64** Docker desktop sandbox for safely test
 - **`jl-agent-kit`:** Copied into `~/github/jl-agent-kit` and synced automatically via `uv run scripts/sync.py` (wires `AGENTS.md`, skills, dual plugins, and `pr-gate`).
 - **Taskwarrior `3.6.0`:** Compiled from source in the image so it matches macOS Taskwarrior 3.x (TaskChampion SQLite) instead of Ubuntu 24.04's incompatible 2.6.2 package.
 
+### Orca browser sidecar trampoline (ORCASBX-22)
+
+The container hardening (`no-new-privileges:true` + `cap_drop: ALL`) disables Chromium's setuid sandbox helper (`/opt/Orca/chrome-sandbox`). When orcad spawns Orca's embedded-browser sidecar (`/opt/Orca/orca-ide --serve ...`) without `--no-sandbox`, Electron FATALs in the zygote before writing `orca-runtime.json`, and orcad marks the browser permanently unavailable for the life of that process — every browser command then returns `browser_unavailable` (upstream stablyai/orca#76276 and #77270 offer no env/flag to inject the flag).
+
+Instead of patching orcad's bundle JS (brittle across `ORCA_VERSION` bumps), the Dockerfile moves the real Electron binary to `/opt/Orca/orca-ide.real` and installs a small statically compiled trampoline (`scripts/orca-ide-trampoline.c`) at `/opt/Orca/orca-ide`:
+
+- **Injects `--no-sandbox`** when orcad spawns the sidecar, so the browser provider starts under container hardening.
+- **Never duplicates** `--no-sandbox` when argv already contains it (the `orca-sandbox-launch` GUI wrapper already passes it).
+- **Pure passthrough when `ELECTRON_RUN_AS_NODE` is set** — the `/opt/Orca/resources/bin/orca-ide` CLI resolver execs the binary in Node mode with this variable set, and Node would choke on `--no-sandbox`.
+- **Stays a compiled ELF binary** (not a `#!` script) because orcad's sidecar resolver skips script candidates; the rename keeps the dirname of `/proc/self/exe` at `/opt/Orca`, so Electron still resolves `resources/` unchanged.
+
+The design is version-agnostic: the Dockerfile reapplies the rename + trampoline on every build, so it survives `ORCA_VERSION` bumps. Hermetic test for the injection logic:
+
+```bash
+./tests/test_orca_sidecar_wrapper.sh
+```
+
 ## Personal Assistant Profile (`orca-personal`, default user `jl-personal`)
 
 Keep your throwaway playground (`orca-sandbox`, user `sandbox`, port `6769`) completely free of personal data, and opt in to `docker-compose.personal.yml` when running your trusted personal assistant (Compose service `orca-personal`, default Linux user/container/hostname `jl-personal` with home `/home/jl-personal`, port `6770`) with `~/jl-wiki` and local Taskwarrior sync.
