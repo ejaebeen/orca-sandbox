@@ -32,7 +32,7 @@ services:
       # while atomic host updates to allowed-domains.txt / temp-domains.txt propagate immediately.
       - ${EGRESS_CONFIG_DIR:-./config}:/etc/squid/config:ro
     healthcheck:
-      test: ["CMD-SHELL", "for p in 3128 11434 6080 ${PERSONAL_ORCA_SERVE_PORT:-6770} 8080; do nc -z 127.0.0.1 $$p || exit 1; done"]
+      test: ["CMD-SHELL", "for p in 3128 11434 6080 ${PERSONAL_ORCA_SERVE_PORT:-6770} 8080 3000; do nc -z 127.0.0.1 $$p || exit 1; done"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -126,6 +126,13 @@ services:
       TASKCHAMPION_CLIENT_ID: ${TASKCHAMPION_CLIENT_ID:-}
       TASKCHAMPION_ENCRYPTION_SECRET: ${TASKCHAMPION_ENCRYPTION_SECRET:-}
       GH_TOKEN: ${PERSONAL_GH_TOKEN:-}
+      # Egress-domain approval tickets (ORCASBX-5): request-domain talks to the
+      # scoped itsaplan reverse proxy on egress-proxy:3000 (exempt from Squid via
+      # NO_PROXY below), which forwards only issue read/search/create + comment
+      # routes to the Mac Studio itsaplan API (host.docker.internal:3000).
+      ITSAPLAN_API_URL: ${ITSAPLAN_API_URL:-http://egress-proxy:3000}
+      ITSAPLAN_API_KEY: ${ITSAPLAN_API_KEY:-}
+      ITSAPLAN_EGRESS_PROJECT: ${ITSAPLAN_EGRESS_PROJECT:-ORCASBX}
     volumes:
       # Read-only seed of jl-agent-kit; copied into the container's own ~/github/jl-agent-kit at startup
       - "${JL_AGENT_KIT_PATH:-../jl-agent-kit}:/seed/jl-agent-kit:ro"

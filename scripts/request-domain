@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""File a deduplicated egress-domain approval ticket in itsaplan (ORCASBX-5).
+
+Bots inside orca-personal that hit a Squid 403 use this CLI to request a new
+egress domain instead of gaining broad itsaplan access. It talks to the
+itsaplan REST API through the scoped egress-proxy reverse proxy
+(egress-proxy:3000 -> Mac Studio host.docker.internal:3000), which forwards
+only the routes needed to read the project scaffold, search issues, and create
+issues; everything else (including the full /mcp tool surface) is denied.
+
+Usage:
+  request-domain <domain> --reason "<why>" [--temp|--permanent] [--bot "<name>"]
+
+  <domain>        Bare hostname (example.com) or subdomain wildcard (.example.com).
+                  Same syntax rules as scripts/allow-domain.sh: no schemes, paths,
+                  ports, IP literals, localhost, or single-label hosts.
+  --reason        Why the domain is needed (required; recorded on the ticket).
+  --temp          Request session-only (temporary) access; default.
+  --permanent     Request persistent access. Mutually exclusive with --temp.
+  --bot           Name of the requesting bot (default: <user>@<hostname>).
+
+Behavior:
+  - Validates the domain BEFORE any network call (invalid input never reaches
+    the API), then fails fast if ITSAPLAN_API_KEY is unset.
+  - Resolves the project's Todo column (stateType "unstarted") and a "Task"
+    issue type at runtime; never hardcodes column/type ids.
+  - Dedupes: if an OPEN (not Done/Canceled, not archived) ticket titled
+    "Allow egress domain: <domain>" already exists, prints its key and exits 0
+    without creating a duplicate.
+  - Otherwise creates the ticket and prints its key (e.g. ORCASBX-7).
+
+On success the ticket key is printed to stdout (nothing else); diagnostics go
+to stderr. Exit codes: 0 created/existing, 1 invalid input or API failure,
+2 usage error.
+
+Environment:
+  ITSAPLAN_API_URL          itsaplan API base URL (default: http://egress-proxy:3000)
+  ITSAPLAN_API_KEY          itsaplan API key; bare or "Bearer "-prefixed (required)
+  ITSAPLAN_EGRESS_PROJECT   project receiving tickets (default: ORCASBX)
+
+The API key is sent as the x-api-key header and is never printed. Requests go
+out on a direct connection (no HTTP proxy): inside the container the target is
+egress-proxy:3000, which NO_PROXY already exempts from Squid.
+"""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import NoReturn
+
+DEFAULT_API_URL = "http://egress-proxy:3000"
+DEFAULT_PROJECT = "ORCASBX"
+TITLE_PREFIX = "Allow egress domain: "
+# itsaplan project keys: ^[A-Z][A-Z0-9]{0,9}$ (apps/api/src/modules/projects/key.ts).
+# \Z (not $) so a trailing newline cannot slip past the anchor in .match().
+PROJECT_KEY_RE = re.compile(r"^[A-Z][A-Z0-9]{0,9}\Z")
+# Mirrors normalize_and_validate_domain() in scripts/allow-domain.sh
+DOMAIN_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+# Column stateTypes that count as "open" for dedupe (everything but done/canceled)
+OPEN_STATE_TYPES = {"backlog", "unstarted", "started"}
+HTTP_TIMEOUT_S = 20
+
+
+def die(message: str) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+def normalize_and_validate_domain(raw: str) -> str:
+    """Lowercase and strictly validate a domain; mirrors allow-domain.sh."""
+    if not raw:
+        die("domain cannot be empty.")
+    domain = raw.lower()
+    if len(domain) > 253:
+        die(f"domain '{raw}' exceeds 253 characters.")
+    check = domain[1:] if domain.startswith(".") else domain
+    if not DOMAIN_LABEL_RE.match(check):
+        die(
+            f"invalid domain '{raw}'. Pass a bare hostname like 'example.com' or "
+            "subdomain wildcard '.example.com' (no scheme, path, port, wildcard '*', "
+            "or IP address)."
+        )
+    tld = check.rsplit(".", 1)[-1]
+    if tld.isdigit() or len(tld) < 2:
+        die(
+            f"invalid domain '{raw}' (IP addresses and numeric/single-character TLDs "
+            "are not allowed)."
+        )
+    return domain
+
+
+def resolve_api_key() -> str:
+    key = (os.environ.get("ITSAPLAN_API_KEY") or "").strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if not key:
+        die(
+            "ITSAPLAN_API_KEY is not set. Set it in .env (or the environment) to your "
+            "itsaplan API key before filing egress-domain tickets."
+        )
+    return key
+
+
+def http_json(opener, base_url: str, method: str, path: str, body: dict | None, api_key: str):
+    """Perform one itsaplan REST call; returns (status, parsed_body_or_None, raw_text)."""
+    url = base_url + path
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("x-api-key", api_key)
+    req.add_header("Accept", "application/json")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with opener.open(req, timeout=HTTP_TIMEOUT_S) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", "replace")
+        except OSError:
+            raw = ""
+        status = exc.code
+    except urllib.error.URLError as exc:
+        die(f"cannot reach itsaplan at {url}: {exc.reason}. Check ITSAPLAN_API_URL.")
+    except (TimeoutError, OSError) as exc:
+        die(f"cannot reach itsaplan at {url}: {exc}. Check ITSAPLAN_API_URL.")
+    try:
+        parsed = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        parsed = None
+    return status, parsed, raw
+
+
+def expect_ok(status: int, parsed, raw: str, action: str):
+    if 200 <= status < 300:
+        return
+    detail = ""
+    if isinstance(parsed, dict):
+        detail = str(parsed.get("error") or parsed.get("message") or "")[:300]
+    elif raw:
+        detail = raw[:300]
+    hint = ""
+    if status == 401:
+        hint = " (check ITSAPLAN_API_KEY)"
+    elif status == 403:
+        hint = " (the scoped egress-proxy denies this route, or the key lacks permission)"
+    elif status == 404:
+        hint = " (check ITSAPLAN_EGRESS_PROJECT and that itsaplan is running)"
+    die(f"{action} failed: HTTP {status}{hint} {detail}".rstrip())
+
+
+def resolve_project(opener, base_url: str, api_key: str, project_key: str) -> dict:
+    status, parsed, raw = http_json(
+        opener, base_url, "GET", f"/projects/{project_key}", None, api_key
+    )
+    expect_ok(status, parsed, raw, f"reading project '{project_key}'")
+    if not isinstance(parsed, dict):
+        die(f"unexpected project response for '{project_key}'.")
+    return parsed
+
+
+def find_open_duplicate(
+    opener, base_url: str, api_key: str, project_key: str, domain: str,
+    column_state: dict[int, str],
+) -> str | None:
+    """Return the identifier of an existing OPEN ticket for <domain>, if any."""
+    expected_title = (TITLE_PREFIX + domain).lower()
+    query = urllib.parse.quote(domain)
+    status, parsed, raw = http_json(
+        opener, base_url, "GET",
+        f"/projects/{project_key}/issues/search?q={query}&limit=100",
+        None, api_key,
+    )
+    expect_ok(status, parsed, raw, "searching existing tickets")
+    if not isinstance(parsed, list):
+        die("unexpected search response while checking for duplicates.")
+    matches = []
+    for hit in parsed:
+        if not isinstance(hit, dict):
+            continue
+        title = str(hit.get("title") or "").strip().lower()
+        if title != expected_title:
+            continue
+        if hit.get("archived"):
+            continue
+        # Unknown/missing columnId is treated as open (prefer dedupe over duplicate)
+        state = column_state.get(hit.get("columnId"), "unstarted")
+        if state not in OPEN_STATE_TYPES:
+            continue
+        matches.append(hit)
+    if not matches:
+        return None
+    # Deterministic pick: most recently updated first; ties broken by identifier
+    matches.sort(key=lambda h: (str(h.get("updatedAt") or ""), str(h.get("identifier") or "")),
+                 reverse=True)
+    return str(matches[0].get("identifier") or "") or None
+
+
+def create_ticket(
+    opener, base_url: str, api_key: str, project_key: str, title: str,
+    description: str, column_id: int, type_id: int | None,
+) -> str:
+    body = {"title": title, "description": description, "columnId": column_id}
+    if type_id is not None:
+        body["typeId"] = type_id
+    status, parsed, raw = http_json(
+        opener, base_url, "POST", f"/projects/{project_key}/issues", body, api_key
+    )
+    expect_ok(status, parsed, raw, "creating ticket")
+    if isinstance(parsed, dict):
+        identifier = parsed.get("identifier")
+        if identifier:
+            return str(identifier)
+        seq = parsed.get("sequenceNumber")
+        if seq is not None:
+            return f"{project_key}-{seq}"
+    die("ticket was created but the API response contained no identifier; "
+        f"check project '{project_key}' on the itsaplan board.")
+    return ""  # unreachable
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="request-domain",
+        description=(
+            "File a deduplicated egress-domain approval ticket in itsaplan. "
+            "Prints the ticket key (e.g. ORCASBX-7) on stdout."
+        ),
+    )
+    parser.add_argument("domain", help="bare hostname (example.com) or wildcard (.example.com)")
+    parser.add_argument("--reason", required=True, help="why the domain is needed")
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument("--temp", action="store_true",
+                       help="request session-only access (default)")
+    scope.add_argument("--permanent", action="store_true",
+                       help="request persistent access")
+    parser.add_argument("--bot", default=None,
+                        help="requesting bot name (default: <user>@<hostname>)")
+    args = parser.parse_args(argv)
+
+    # Validate everything BEFORE any network call so invalid input never
+    # reaches the API (and so a missing key fails fast).
+    domain = normalize_and_validate_domain(args.domain)
+    # Flatten all whitespace (CR/LF included) so bot-supplied text can never
+    # inject extra "- ..." lines into the ticket description structure that
+    # approve-domain-ticket.sh anchors its scope extraction on.
+    reason = " ".join(args.reason.split())
+    if not reason:
+        die("--reason cannot be empty.")
+    bot = " ".join((args.bot or "").split())
+    if not bot:
+        try:
+            user = getpass.getuser()
+        except (KeyError, ImportError):
+            user = os.environ.get("USER") or os.environ.get("USERNAME") or "unknown"
+        host = socket.gethostname() or "unknown"
+        bot = f"{user}@{host}"
+
+    api_key = resolve_api_key()
+    base_url = (os.environ.get("ITSAPLAN_API_URL") or DEFAULT_API_URL).strip().rstrip("/")
+    if not base_url:
+        base_url = DEFAULT_API_URL
+    project_key = (os.environ.get("ITSAPLAN_EGRESS_PROJECT") or DEFAULT_PROJECT).strip()
+    if not PROJECT_KEY_RE.match(project_key):
+        die(
+            f"invalid ITSAPLAN_EGRESS_PROJECT '{project_key}' "
+            "(itsaplan project keys match ^[A-Z][A-Z0-9]{0,9}$)."
+        )
+
+    # Direct connection: inside the container the target is egress-proxy:3000,
+    # which NO_PROXY already exempts from Squid.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    project = resolve_project(opener, base_url, api_key, project_key)
+    columns = project.get("columns") or []
+    column_state: dict = {}
+    todo_column_id = None
+    for col in columns:
+        if not isinstance(col, dict):
+            continue
+        col_id = col.get("id")
+        state = str(col.get("stateType") or "")
+        if col_id is not None:
+            column_state[col_id] = state
+        if state == "unstarted" and todo_column_id is None:
+            todo_column_id = col_id
+    if todo_column_id is None:
+        die(f"project '{project_key}' has no column with stateType 'unstarted' (Todo).")
+    type_id = None
+    for itype in project.get("issueTypes") or []:
+        if isinstance(itype, dict) and str(itype.get("name") or "").lower() == "task":
+            type_id = itype.get("id")
+            break
+
+    existing = find_open_duplicate(
+        opener, base_url, api_key, project_key, domain, column_state
+    )
+    if existing:
+        print(existing)
+        print(
+            f"Note: an open ticket for '{domain}' already exists; not creating a duplicate.",
+            file=sys.stderr,
+        )
+        return 0
+
+    # Default (neither flag) is the conservative temporary scope
+    scope_cmd = "add" if args.permanent else "temp"
+    scope_label = "temporary (session-only)" if scope_cmd == "temp" else "persistent"
+    title = TITLE_PREFIX + domain
+    description = (
+        "Egress domain approval request filed automatically by a bot inside "
+        "orca-personal.\n"
+        "\n"
+        f"- Requesting bot: {bot}\n"
+        f"- Reason: {reason}\n"
+        f"- Recommended scope: {scope_label}\n"
+        f"- Squid command: ./scripts/allow-domain.sh {scope_cmd} {domain}\n"
+        "\n"
+        "To approve on the Mac Studio host (validates the domain, adds it to the "
+        "Squid allowlist, comments here, and moves this ticket to Done):\n"
+        "  ./scripts/approve-domain-ticket.sh <this-ticket> [--temp|--permanent]"
+    )
+    identifier = create_ticket(
+        opener, base_url, api_key, project_key, title, description,
+        todo_column_id, type_id,
+    )
+    print(identifier)
+    print(
+        f"Note: filed '{title}' as {identifier} ({scope_label}); "
+        "approve it with scripts/approve-domain-ticket.sh on the host.",
+        file=sys.stderr,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

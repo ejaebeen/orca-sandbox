@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sidecar entrypoint: TCP port forwarders (host <-> personal_internal), Ollama HTTP proxy, and Squid egress proxy.
+# Sidecar entrypoint: TCP port forwarders (host <-> personal_internal), Ollama + itsaplan HTTP proxies, and Squid egress proxy.
 # If ANY child process exits, the container exits so Docker's restart policy recovers it.
 set -euo pipefail
 
@@ -38,7 +38,12 @@ PIDS+=("$!")
 nginx -c /etc/nginx/ollama-proxy.conf -g "daemon off;" &
 PIDS+=("$!")
 
-echo "[egress-proxy] Forwarders active (noVNC:${NOVNC_INTERNAL_PORT}, orca:${ORCA_SERVE_PORT}, taskchampion:${TASKCHAMPION_INTERNAL_PORT}, ollama:11434). Starting Squid on :3128..."
+# Reverse-proxy Mac Studio itsaplan REST API (issue read/create/comment routes only)
+# into personal_internal for the request-domain CLI (ORCASBX-5)
+nginx -c /etc/nginx/itsaplan-proxy.conf -g "daemon off;" &
+PIDS+=("$!")
+
+echo "[egress-proxy] Forwarders active (noVNC:${NOVNC_INTERNAL_PORT}, orca:${ORCA_SERVE_PORT}, taskchampion:${TASKCHAMPION_INTERNAL_PORT}, ollama:11434, itsaplan:3000). Starting Squid on :3128..."
 
 # Run Squid in foreground (-N); `squid -k reconfigure` reloads it live via its PID file without exiting
 squid -N -f /etc/squid/squid.conf &
