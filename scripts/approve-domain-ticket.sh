@@ -48,16 +48,19 @@ approval on the ticket, and moves the ticket to the project's Done column.
 Environment:
   ITSAPLAN_API_URL        default: http://localhost:3000
   ITSAPLAN_API_KEY        required (environment, else host .env)
+  APPROVE_ENV_FILE        optional override of the .env location (test hook)
   EGRESS_CONFIG_DIR       passed through to allow-domain.sh
   EGRESS_PROXY_CONTAINER  passed through to allow-domain.sh
 EOF
 }
 
-# Resolve a value from the environment, else the host .env (never print secrets)
+# Resolve a value from the environment, else the host .env (never print secrets).
+# APPROVE_ENV_FILE overrides the .env location (test hook for hermetic runs).
 read_env_value() {
   local key="$1" value=""
-  if [[ -f "$REPO_ROOT/.env" ]]; then
-    value="$(sed -nE "s/^${key}=//p" "$REPO_ROOT/.env" | tail -n 1)"
+  local env_file="${APPROVE_ENV_FILE:-$REPO_ROOT/.env}"
+  if [[ -f "$env_file" ]]; then
+    value="$(sed -nE "s/^${key}=//p" "$env_file" | tail -n 1)"
     value="${value//$'\r'/}"
     value="${value#\"}"; value="${value%\"}"
     value="${value#\'}"; value="${value%\'}"

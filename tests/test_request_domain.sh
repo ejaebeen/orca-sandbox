@@ -217,6 +217,11 @@ cp "$REPO_ROOT/config/base-domains.txt" "$APPROVE_TMP/base-domains.txt"
 export EGRESS_CONFIG_DIR="$APPROVE_TMP"
 # Point at a container that never exists so allow-domain.sh reloads are skipped
 export EGRESS_PROXY_CONTAINER="approve-domain-unit-test-nonexistent"
+# Detach from the repo .env so the "missing key" case (10d) stays hermetic even
+# when ITSAPLAN_API_KEY is set in the repo .env (the documented setup path):
+# the approve script falls back to .env for its key, which would otherwise make
+# 10d pass/fail based on the host's real configuration.
+export APPROVE_ENV_FILE="$TMP/no-env-file"
 
 approve() { OUT="$("$APPROVE" "$@" 2>&1)"; APPROVE_RC=$?; }
 
