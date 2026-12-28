@@ -36,7 +36,7 @@ Commands:
   list              List domains across base, persistent, and temporary allowlists
   blocked [limit]   Show blocked requests (TCP_DENIED/403) from Squid access log (default limit: 30)
   clear-temp        Remove all entries from config/temp-domains.txt and reload Squid
-  sync-wiki         Sync current config/*.txt allowlists to \$JL_WIKI_PATH/memories/orca-egress-allowlist.md
+  sync-wiki         Sync current config/*.txt allowlists to $JL_WIKI_PATH/memories/orca-egress-allowlist.md
   reload            Trigger live Squid reload (squid -k reconfigure) without restarting orca-personal
 
 Domain syntax:
@@ -46,7 +46,7 @@ Domain syntax:
 Environment overrides:
   EGRESS_PROXY_CONTAINER   Docker container name (default: orca-egress-proxy)
   EGRESS_CONFIG_DIR        Host config directory (default: <repo>/config)
-  JL_WIKI_PATH             Local-only jl-wiki Git repo path (default: \$HOME/jl-wiki; skipped when EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH)
+  JL_WIKI_PATH             Local-only jl-wiki Git repo path (default: $HOME/jl-wiki; skipped when EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH)
   EGRESS_WIKI_SYNC         Set to 0 to disable automatic jl-wiki syncing (default: 1)
 EOF
 }
@@ -144,16 +144,16 @@ write_wiki_file_atomic() {
   local target="$1"
   local content="$2"
   local dir
-  dir="$(dirname "$target")"
+  dir="$(dirname "$target")" || return 1
 
-  mkdir -p "$dir"
+  mkdir -p "$dir" || return 1
   local tmp
-  tmp="$(mktemp "$dir/.wiki-sync.tmp.XXXXXX")"
+  tmp="$(mktemp "$dir/.wiki-sync.tmp.XXXXXX")" || return 1
   trap 'rm -f "$tmp"' RETURN
 
-  printf '%s\n' "$content" > "$tmp"
-  chmod 644 "$tmp"
-  mv "$tmp" "$target"
+  printf '%s\n' "$content" > "$tmp" || return 1
+  chmod 644 "$tmp" || return 1
+  mv "$tmp" "$target" || return 1
   trap - RETURN
 }
 
@@ -249,6 +249,11 @@ sync_wiki_allowlist() {
     return 0
   fi
 
+  if [[ ! -w "$wiki_dir" ]]; then
+    echo "Warning: jl-wiki directory '$wiki_dir' is not writable; skipping jl-wiki sync." >&2
+    return 0
+  fi
+
   local today allowlist_rel index_rel log_rel
   today="$(date +%Y-%m-%d)"
   allowlist_rel="memories/orca-egress-allowlist.md"
@@ -270,7 +275,10 @@ sync_wiki_allowlist() {
 
   local touched=()
   if [[ "$allowlist_changed" == "1" ]]; then
-    write_wiki_file_atomic "$wiki_dir/$allowlist_rel" "$rendered"
+    if ! write_wiki_file_atomic "$wiki_dir/$allowlist_rel" "$rendered"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$allowlist_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
     touched+=("$allowlist_rel")
   fi
 
@@ -294,12 +302,18 @@ Reference facts and life decisions. Never store passwords, PINs, card numbers, o
 $index_bullet
 EOF
 )"
-    write_wiki_file_atomic "$wiki_dir/$index_rel" "$new_index"
+    if ! write_wiki_file_atomic "$wiki_dir/$index_rel" "$new_index"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$index_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
     touched+=("$index_rel")
   elif ! grep -Fq '(./orca-egress-allowlist.md)' "$wiki_dir/$index_rel" && ! grep -Fq '(orca-egress-allowlist.md)' "$wiki_dir/$index_rel"; then
     local existing_index
     existing_index="$(cat "$wiki_dir/$index_rel")"
-    write_wiki_file_atomic "$wiki_dir/$index_rel" "$(printf '%s\n%s' "$existing_index" "$index_bullet")"
+    if ! write_wiki_file_atomic "$wiki_dir/$index_rel" "$(printf '%s\n%s' "$existing_index" "$index_bullet")"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$index_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
     touched+=("$index_rel")
   fi
 
@@ -325,7 +339,10 @@ Chronological log of notable additions, decisions, and weekly reviews in \`jl-wi
 - $log_bullet
 EOF
 )"
-      write_wiki_file_atomic "$wiki_dir/$log_rel" "$new_log"
+      if ! write_wiki_file_atomic "$wiki_dir/$log_rel" "$new_log"; then
+        echo "Warning: failed to write jl-wiki file '$wiki_dir/$log_rel'; skipping jl-wiki sync." >&2
+        return 0
+      fi
     else
       local existing_log last_heading updated_log
       existing_log="$(cat "$wiki_dir/$log_rel")"
@@ -335,7 +352,10 @@ EOF
       else
         updated_log="$(printf '%s\n\n## %s\n- %s' "$existing_log" "$today" "$log_bullet")"
       fi
-      write_wiki_file_atomic "$wiki_dir/$log_rel" "$updated_log"
+      if ! write_wiki_file_atomic "$wiki_dir/$log_rel" "$updated_log"; then
+        echo "Warning: failed to write jl-wiki file '$wiki_dir/$log_rel'; skipping jl-wiki sync." >&2
+        return 0
+      fi
     fi
     touched+=("$log_rel")
   fi

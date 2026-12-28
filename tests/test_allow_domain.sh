@@ -10,10 +10,12 @@ TMP_CFG="$(mktemp -d)"
 TMP_WIKI=""
 TMP_HOME=""
 TMP_NONGIT=""
-trap 'rm -rf "$TMP_CFG" ${TMP_WIKI:+"$TMP_WIKI"} ${TMP_HOME:+"$TMP_HOME"} ${TMP_NONGIT:+"$TMP_NONGIT"}' EXIT
+TMP_ROWIKI=""
+trap '[[ -n "$TMP_ROWIKI" ]] && chmod -R u+w "$TMP_ROWIKI" 2>/dev/null || true; rm -rf "$TMP_CFG" ${TMP_WIKI:+"$TMP_WIKI"} ${TMP_HOME:+"$TMP_HOME"} ${TMP_NONGIT:+"$TMP_NONGIT"} ${TMP_ROWIKI:+"$TMP_ROWIKI"}' EXIT
 cp "$REPO_ROOT/config/base-domains.txt" "$TMP_CFG/"
 
 export EGRESS_CONFIG_DIR="$TMP_CFG"
+unset JL_WIKI_PATH EGRESS_WIKI_SYNC
 # Point at a container that never exists so reloads are skipped without touching Docker
 export EGRESS_PROXY_CONTAINER="allow-domain-unit-test-nonexistent"
 
@@ -268,7 +270,44 @@ rc=$?
   && ok "wiki sync: EGRESS_CONFIG_DIR override without JL_WIKI_PATH leaves \$HOME/jl-wiki untouched" \
   || fail "wiki sync: EGRESS_CONFIG_DIR override without JL_WIKI_PATH leaves \$HOME/jl-wiki untouched"
 
-# 11. No stray wiki temp files left behind
+# 11. --help prints clean env var names without literal backslash escapes
+help_out="$("$SCRIPT" --help 2>&1)"
+if grep -Fq '$JL_WIKI_PATH' <<<"$help_out" \
+   && grep -Fq '$HOME/jl-wiki' <<<"$help_out" \
+   && ! grep -Fq '\$' <<<"$help_out"; then
+  ok "usage: --help prints \$JL_WIKI_PATH and \$HOME/jl-wiki without backslash escapes"
+else
+  fail "usage: --help prints \$JL_WIKI_PATH and \$HOME/jl-wiki without backslash escapes"
+fi
+
+# 12. Unwritable JL_WIKI_PATH and memories/ subdirectory warn and exit 0 (non-root only)
+if [[ "$(id -u)" -ne 0 ]]; then
+  TMP_ROWIKI="$(mktemp -d)"
+  git -C "$TMP_ROWIKI" init -q
+  git -C "$TMP_ROWIKI" config user.name "Test User"
+  git -C "$TMP_ROWIKI" config user.email "test@local"
+  printf '%s\n' "seed" > "$TMP_ROWIKI/seed.md"
+  git -C "$TMP_ROWIKI" add seed.md
+  git -C "$TMP_ROWIKI" commit -q -m "seed"
+  chmod a-w "$TMP_ROWIKI"
+  err_out="$(JL_WIKI_PATH="$TMP_ROWIKI" "$SCRIPT" add rowiki1.example.com 2>&1)"
+  rc=$?
+  chmod u+w "$TMP_ROWIKI"
+  [[ "$rc" -eq 0 ]] && has allowed-domains.txt rowiki1.example.com && grep -qi 'not writable' <<<"$err_out" \
+    && ok "wiki sync: unwritable JL_WIKI_PATH warns and exits 0" \
+    || fail "wiki sync: unwritable JL_WIKI_PATH warns and exits 0 (rc=$rc, out='$err_out')"
+
+  mkdir -p "$TMP_ROWIKI/memories"
+  chmod a-w "$TMP_ROWIKI/memories"
+  err_out="$(JL_WIKI_PATH="$TMP_ROWIKI" "$SCRIPT" add rowiki2.example.com 2>&1)"
+  rc=$?
+  chmod -R u+w "$TMP_ROWIKI"
+  [[ "$rc" -eq 0 ]] && has allowed-domains.txt rowiki2.example.com && grep -qi 'warning' <<<"$err_out" \
+    && ok "wiki sync: unwritable memories/ subdirectory warns and exits 0" \
+    || fail "wiki sync: unwritable memories/ subdirectory warns and exits 0 (rc=$rc, out='$err_out')"
+fi
+
+# 13. No stray wiki temp files left behind
 if compgen -G "$TMP_WIKI/.wiki-sync.tmp.*" >/dev/null || compgen -G "$TMP_WIKI/memories/.wiki-sync.tmp.*" >/dev/null; then
   fail "wiki sync: no leftover temp files"
 else

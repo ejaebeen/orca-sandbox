@@ -215,6 +215,7 @@ APPROVE_TMP="$TMP/approve-cfg"
 mkdir -p "$APPROVE_TMP"
 cp "$REPO_ROOT/config/base-domains.txt" "$APPROVE_TMP/base-domains.txt"
 export EGRESS_CONFIG_DIR="$APPROVE_TMP"
+unset JL_WIKI_PATH EGRESS_WIKI_SYNC
 # Point at a container that never exists so allow-domain.sh reloads are skipped
 export EGRESS_PROXY_CONTAINER="approve-domain-unit-test-nonexistent"
 # Detach from the repo .env so the "missing key" case (10d) stays hermetic even
