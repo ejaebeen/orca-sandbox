@@ -394,6 +394,44 @@ else
   fail "approve fails fast on 'Bearer   ' empty key before any HTTP call (rc=$rc_bearer_empty, log $before_total->$after_total, out='$OUT')"
 fi
 
+# 10k. approve-domain-ticket.sh passes JL_WIKI_PATH through to allow-domain.sh so
+# approving permanent and temporary tickets syncs the local jl-wiki repo (ORCASBX-11).
+WIKI_TMP="$TMP/wiki"
+mkdir -p "$WIKI_TMP"
+git -C "$WIKI_TMP" init -q
+git -C "$WIKI_TMP" config user.name "Test User"
+git -C "$WIKI_TMP" config user.email "test@local"
+printf '%s\n' "seed" > "$WIKI_TMP/seed.md"
+git -C "$WIKI_TMP" add seed.md
+git -C "$WIKI_TMP" commit -q -m "seed"
+WIKI_NOTE="$WIKI_TMP/memories/orca-egress-allowlist.md"
+
+before_wiki_commits="$(git -C "$WIKI_TMP" rev-list --count HEAD)"
+OUT="$(JL_WIKI_PATH="$WIKI_TMP" "$APPROVE" "ORCASBX-4" --permanent 2>&1)"; APPROVE_RC=$?
+after_wiki_commits="$(git -C "$WIKI_TMP" rev-list --count HEAD)"
+if [[ "$APPROVE_RC" -eq 0 ]] && has allowed-domains.txt "example.org" \
+   && [[ "$after_wiki_commits" -eq "$((before_wiki_commits + 1))" ]] \
+   && grep -qx 'type: Memory' "$WIKI_NOTE" 2>/dev/null \
+   && grep -Fq '`example.org`' "$WIKI_NOTE" 2>/dev/null \
+   && grep -Fq '(./orca-egress-allowlist.md)' "$WIKI_TMP/memories/index.md" 2>/dev/null \
+   && grep -Fq 'example.org' "$WIKI_TMP/log.md" 2>/dev/null; then
+  ok "approve --permanent syncs domain to jl-wiki and commits"
+else
+  fail "approve --permanent syncs domain to jl-wiki and commits (rc=$APPROVE_RC, commits $before_wiki_commits->$after_wiki_commits, out='$OUT')"
+fi
+
+before_wiki_commits="$after_wiki_commits"
+OUT="$(JL_WIKI_PATH="$WIKI_TMP" "$APPROVE" "ORCASBX-5" --temp 2>&1)"; APPROVE_RC=$?
+after_wiki_commits="$(git -C "$WIKI_TMP" rev-list --count HEAD)"
+if [[ "$APPROVE_RC" -eq 0 ]] && has temp-domains.txt ".sub.example.org" \
+   && [[ "$after_wiki_commits" -eq "$((before_wiki_commits + 1))" ]] \
+   && grep -Fq '`example.org`' "$WIKI_NOTE" 2>/dev/null \
+   && grep -Fq '`.sub.example.org`' "$WIKI_NOTE" 2>/dev/null; then
+  ok "approve --temp syncs wildcard domain to jl-wiki while keeping persistent entries"
+else
+  fail "approve --temp syncs wildcard domain to jl-wiki while keeping persistent entries (rc=$APPROVE_RC, commits $before_wiki_commits->$after_wiki_commits, out='$OUT')"
+fi
+
 echo ""
 echo "passed=$PASS failed=$FAIL"
 [[ "$FAIL" -eq 0 ]]

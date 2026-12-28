@@ -197,7 +197,19 @@ All outbound HTTP/HTTPS requests from `orca-personal` must pass through `egress-
 
 # List all active domains across base, persistent, and temporary tiers
 ./scripts/allow-domain.sh list
+
+# Resync $JL_WIKI_PATH/memories/orca-egress-allowlist.md from config/*.txt without reloading Squid
+./scripts/allow-domain.sh sync-wiki
 ```
+
+**Automatic `jl-wiki` allowlist sync:**
+- `add`, `temp`, `remove`, and `clear-temp` (and therefore `scripts/approve-domain-ticket.sh`) automatically regenerate `$JL_WIKI_PATH/memories/orca-egress-allowlist.md` (OKF v0.3 `type: Memory`, listing **Persistent**, **Temporary**, and **Baseline** tiers from `config/*.txt`), ensure `memories/index.md` links to it, append a dated bullet to `log.md` only when the rendered allowlist changes, and commit locally via `git commit --only` (never pushing and never sweeping unrelated staged or dirty files).
+- Run `./scripts/allow-domain.sh sync-wiki` at any time to resync from current `config/*.txt` files without reloading Squid. No-op syncs and `updated:`-date-only differences create no commit and no duplicate `log.md` entry.
+- Overrides & safety guards:
+  - `JL_WIKI_PATH`: local-only `jl-wiki` Git repository path (default: `$HOME/jl-wiki`).
+  - `EGRESS_WIKI_SYNC=0`: explicitly disable automatic syncing.
+  - When `EGRESS_CONFIG_DIR` is overridden without an explicit `JL_WIKI_PATH`, wiki sync is skipped by default so tests and disposable stacks never touch `$HOME/jl-wiki`.
+  - If `JL_WIKI_PATH` does not exist or is not a Git repository, `allow-domain.sh` logs a warning and exits `0` so Squid allowlist mutations and reloads are never blocked.
 
 **Request / approval workflow (bots, `request-domain` CLI):**
 
