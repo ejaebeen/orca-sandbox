@@ -34,6 +34,21 @@ RUN curl -fsSL "https://github.com/GothenburgBitFactory/taskwarrior/releases/dow
     && DESTDIR=/opt/taskwarrior cmake --install build \
     && /opt/taskwarrior/usr/local/bin/task --version
 
+# ORCASBX-22: builder stage for the Orca sidecar trampoline. Statically linked so
+# the final stage gains no new runtime dependencies. The trampoline must be a
+# compiled ELF binary (not a #! script) because orcad's sidecar resolver skips
+# script candidates.
+FROM ubuntu:24.04 AS orca-trampoline-builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc \
+    libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY scripts/orca-ide-trampoline.c /tmp/orca-ide-trampoline.c
+RUN gcc -static -O2 -Wall -Wextra -Werror \
+    -o /tmp/orca-ide-trampoline /tmp/orca-ide-trampoline.c
+
 FROM ubuntu:24.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -105,6 +120,25 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
     && apt-get install -y --no-install-recommends /tmp/orca-ide.deb \
     && rm -f /tmp/orca-ide.deb \
     && rm -rf /var/lib/apt/lists/*
+
+# ORCASBX-22: move the real Electron binary aside and install the trampoline at
+# /opt/Orca/orca-ide. When orcad spawns the embedded-browser sidecar
+# (`/opt/Orca/orca-ide --serve ...`) the trampoline injects --no-sandbox, so the
+# browser provider can start under the container's no-new-privileges +
+# cap_drop: ALL hardening (which disables Chromium's setuid chrome-sandbox
+# helper). Version-agnostic: reapplied by this Dockerfile on every
+# ORCA_VERSION bump. See scripts/orca-ide-trampoline.c and the README section
+# "Orca browser sidecar trampoline".
+COPY --from=orca-trampoline-builder /tmp/orca-ide-trampoline /opt/Orca/orca-ide.trampoline
+RUN set -eu \
+    && if [ ! -f /opt/Orca/orca-ide ]; then \
+         echo "ORCASBX-22: expected Orca binary at /opt/Orca/orca-ide (ORCA_VERSION=${ORCA_VERSION} layout change?)" >&2; \
+         exit 1; \
+       fi \
+    && mv /opt/Orca/orca-ide /opt/Orca/orca-ide.real \
+    && install -m 755 /opt/Orca/orca-ide.trampoline /opt/Orca/orca-ide \
+    && rm -f /opt/Orca/orca-ide.trampoline \
+    && test -x /opt/Orca/orca-ide.real
 
 # Wrapper so launching Orca GUI inside an unprivileged container passes safe Electron flags
 # and honors egress proxy settings (when configured on orca-personal) without affecting orca-sandbox.
