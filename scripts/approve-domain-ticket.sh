@@ -21,6 +21,8 @@
 #                           (resolved from the environment, else the host .env)
 #   EGRESS_CONFIG_DIR       passed through to allow-domain.sh (default: <repo>/config)
 #   EGRESS_PROXY_CONTAINER  passed through to allow-domain.sh (default: orca-egress-proxy)
+#   JL_WIKI_PATH            passed through to allow-domain.sh (default: $HOME/jl-wiki)
+#   EGRESS_WIKI_SYNC        passed through to allow-domain.sh (0 disables wiki sync)
 #
 # Requires: bash, curl, jq, and the host itsaplan API reachable at ITSAPLAN_API_URL.
 set -euo pipefail
@@ -51,6 +53,8 @@ Environment:
   APPROVE_ENV_FILE        optional override of the .env location (test hook)
   EGRESS_CONFIG_DIR       passed through to allow-domain.sh
   EGRESS_PROXY_CONTAINER  passed through to allow-domain.sh
+  JL_WIKI_PATH            passed through to allow-domain.sh
+  EGRESS_WIKI_SYNC        passed through to allow-domain.sh (0 disables wiki sync)
 EOF
 }
 

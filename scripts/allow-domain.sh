@@ -7,13 +7,19 @@
 #   ./scripts/allow-domain.sh list              Show active domains by tier
 #   ./scripts/allow-domain.sh blocked [limit]   Show recent HTTP 403 blocked requests from Squid
 #   ./scripts/allow-domain.sh clear-temp        Clear all session-only domains
+#   ./scripts/allow-domain.sh sync-wiki         Sync config/*.txt allowlists to jl-wiki
 #   ./scripts/allow-domain.sh reload            Revalidate and live-reload Squid
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+CONFIG_DIR_OVERRIDDEN=0
+if [[ -n "${EGRESS_CONFIG_DIR:-}" ]]; then
+  CONFIG_DIR_OVERRIDDEN=1
+fi
 CONFIG_DIR="${EGRESS_CONFIG_DIR:-$REPO_ROOT/config}"
 CONTAINER="${EGRESS_PROXY_CONTAINER:-orca-egress-proxy}"
+WIKI_SYNC="${EGRESS_WIKI_SYNC:-1}"
 
 BASE_FILE="$CONFIG_DIR/base-domains.txt"
 ALLOWED_FILE="$CONFIG_DIR/allowed-domains.txt"
@@ -30,6 +36,7 @@ Commands:
   list              List domains across base, persistent, and temporary allowlists
   blocked [limit]   Show blocked requests (TCP_DENIED/403) from Squid access log (default limit: 30)
   clear-temp        Remove all entries from config/temp-domains.txt and reload Squid
+  sync-wiki         Sync current config/*.txt allowlists to $JL_WIKI_PATH/memories/orca-egress-allowlist.md
   reload            Trigger live Squid reload (squid -k reconfigure) without restarting orca-personal
 
 Domain syntax:
@@ -39,6 +46,8 @@ Domain syntax:
 Environment overrides:
   EGRESS_PROXY_CONTAINER   Docker container name (default: orca-egress-proxy)
   EGRESS_CONFIG_DIR        Host config directory (default: <repo>/config)
+  JL_WIKI_PATH             Local-only jl-wiki Git repo path (default: $HOME/jl-wiki; skipped when EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH)
+  EGRESS_WIKI_SYNC         Set to 0 to disable automatic jl-wiki syncing (default: 1)
 EOF
 }
 
@@ -131,11 +140,286 @@ write_file_atomic() {
   trap - RETURN
 }
 
+write_wiki_file_atomic() {
+  local target="$1"
+  local content="$2"
+  local dir
+  dir="$(dirname "$target")" || return 1
+
+  mkdir -p "$dir" || return 1
+  local tmp
+  tmp="$(mktemp "$dir/.wiki-sync.tmp.XXXXXX")" || return 1
+  trap 'rm -f "$tmp"' RETURN
+
+  printf '%s\n' "$content" > "$tmp" || return 1
+  chmod 644 "$tmp" || return 1
+  mv "$tmp" "$target" || return 1
+  trap - RETURN
+}
+
+normalize_allowlist_for_diff() {
+  awk 'NR <= 10 && /^updated:[[:space:]]/ { next } { print }'
+}
+
+format_domain_bullets() {
+  local entries="$1"
+  if [[ -z "$entries" ]]; then
+    printf '%s\n' "_(none)_"
+    return 0
+  fi
+  while IFS= read -r entry; do
+    [[ -n "$entry" ]] && printf -- '- `%s`\n' "$entry"
+  done <<< "$entries"
+}
+
+render_wiki_allowlist() {
+  local today="$1"
+  local persistent_entries temp_entries base_entries
+  persistent_entries="$(read_entries "$ALLOWED_FILE" | LC_ALL=C sort -u)"
+  temp_entries="$(read_entries "$TEMP_FILE" | LC_ALL=C sort -u)"
+  base_entries="$(read_entries "$BASE_FILE")"
+
+  cat <<EOF
+---
+type: Memory
+title: "orca-personal approved egress domains"
+description: "Auto-synced list of persistent, temporary, and baseline outbound domains reachable through the Squid egress proxy inside orca-personal."
+tags: [orca, egress, allowlist]
+updated: $today
+---
+
+# orca-personal Approved Egress Domains
+
+\`orca-personal\` runs behind an egress-locked Squid proxy (\`orca-egress-proxy\`). Only domains listed below are reachable; anything else returns HTTP \`403\` and requires a \`request-domain\` ticket in \`itsaplan\` (\`ORCASBX\`).
+
+> Managed automatically by \`scripts/allow-domain.sh\` (and \`scripts/approve-domain-ticket.sh\`). Run \`./scripts/allow-domain.sh sync-wiki\` to resync from host \`config/*.txt\`.
+
+## Persistent Host-Approved Domains
+Source: \`config/allowed-domains.txt\`
+
+$(format_domain_bullets "$persistent_entries")
+
+## Temporary / Session-Only Domains
+Source: \`config/temp-domains.txt\`
+
+$(format_domain_bullets "$temp_entries")
+
+## Baseline Domains (Always Allowed)
+Source: \`config/base-domains.txt\`
+
+$(format_domain_bullets "$base_entries")
+
+## Notes for Agents
+- Check this list before filing a new \`request-domain\` ticket so you can reuse already-approved sources.
+- Temporary domains remain active until cleared via \`./scripts/allow-domain.sh remove <domain>\` or \`./scripts/allow-domain.sh clear-temp\`.
+EOF
+}
+
+sync_wiki_allowlist() {
+  local action="$1"
+  local domain="${2:-}"
+
+  if [[ "$WIKI_SYNC" == "0" ]]; then
+    if [[ "$action" == "sync-wiki" ]]; then
+      echo "Note: jl-wiki sync disabled (EGRESS_WIKI_SYNC=0); skipping."
+    fi
+    return 0
+  fi
+
+  if [[ "$CONFIG_DIR_OVERRIDDEN" == "1" && -z "${JL_WIKI_PATH:-}" ]]; then
+    if [[ "$action" == "sync-wiki" ]]; then
+      echo "Note: skipping jl-wiki sync because EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH."
+    fi
+    return 0
+  fi
+
+  local wiki_dir="${JL_WIKI_PATH:-$HOME/jl-wiki}"
+  if [[ ! -d "$wiki_dir" ]]; then
+    echo "Warning: jl-wiki directory not found at '$wiki_dir'; skipping jl-wiki sync." >&2
+    return 0
+  fi
+
+  if ! command -v git >/dev/null 2>&1; then
+    echo "Warning: git not found on PATH; skipping jl-wiki sync." >&2
+    return 0
+  fi
+
+  if [[ ! -e "$wiki_dir/.git" ]] || ! git -C "$wiki_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "Warning: '$wiki_dir' is not a Git repository; skipping jl-wiki sync." >&2
+    return 0
+  fi
+
+  if [[ ! -w "$wiki_dir" ]]; then
+    echo "Warning: jl-wiki directory '$wiki_dir' is not writable; skipping jl-wiki sync." >&2
+    return 0
+  fi
+
+  local today allowlist_rel index_rel log_rel
+  today="$(date +%Y-%m-%d)"
+  allowlist_rel="memories/orca-egress-allowlist.md"
+  index_rel="memories/index.md"
+  log_rel="log.md"
+
+  local rendered
+  rendered="$(render_wiki_allowlist "$today")"
+
+  local allowlist_changed=1
+  if [[ -f "$wiki_dir/$allowlist_rel" ]]; then
+    local existing_norm rendered_norm
+    existing_norm="$(normalize_allowlist_for_diff < "$wiki_dir/$allowlist_rel")"
+    rendered_norm="$(printf '%s\n' "$rendered" | normalize_allowlist_for_diff)"
+    if [[ "$existing_norm" == "$rendered_norm" ]]; then
+      allowlist_changed=0
+    fi
+  fi
+
+  local touched=()
+  if [[ "$allowlist_changed" == "1" ]]; then
+    if ! write_wiki_file_atomic "$wiki_dir/$allowlist_rel" "$rendered"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$allowlist_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
+    touched+=("$allowlist_rel")
+  fi
+
+  local index_bullet='- [orca-personal approved egress domains](./orca-egress-allowlist.md) — Auto-synced persistent, temporary, and baseline outbound domains reachable inside `orca-personal`.'
+  if [[ ! -f "$wiki_dir/$index_rel" ]]; then
+    local new_index
+    new_index="$(cat <<EOF
+---
+type: Index
+title: Memories
+description: Durable personal facts, people, home, health, finances, and key life decisions.
+tags: [index, memories]
+---
+
+# Memories
+
+Reference facts and life decisions. Never store passwords, PINs, card numbers, or API secrets here.
+
+## Entries
+
+$index_bullet
+EOF
+)"
+    if ! write_wiki_file_atomic "$wiki_dir/$index_rel" "$new_index"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$index_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
+    touched+=("$index_rel")
+  elif ! grep -Fq '(./orca-egress-allowlist.md)' "$wiki_dir/$index_rel" && ! grep -Fq '(orca-egress-allowlist.md)' "$wiki_dir/$index_rel"; then
+    local existing_index
+    existing_index="$(cat "$wiki_dir/$index_rel")"
+    if ! write_wiki_file_atomic "$wiki_dir/$index_rel" "$(printf '%s\n%s' "$existing_index" "$index_bullet")"; then
+      echo "Warning: failed to write jl-wiki file '$wiki_dir/$index_rel'; skipping jl-wiki sync." >&2
+      return 0
+    fi
+    touched+=("$index_rel")
+  fi
+
+  if [[ "$allowlist_changed" == "1" ]]; then
+    local log_bullet
+    case "$action" in
+      add)        log_bullet="Updated \`memories/orca-egress-allowlist.md\` (added persistent domain \`$domain\`)." ;;
+      temp)       log_bullet="Updated \`memories/orca-egress-allowlist.md\` (added temporary domain \`$domain\`)." ;;
+      remove)     log_bullet="Updated \`memories/orca-egress-allowlist.md\` (removed domain \`$domain\`)." ;;
+      clear-temp) log_bullet="Updated \`memories/orca-egress-allowlist.md\` (cleared temporary domains)." ;;
+      sync-wiki)  log_bullet="Synced \`memories/orca-egress-allowlist.md\` from host egress allowlist config." ;;
+      *)          log_bullet="Updated \`memories/orca-egress-allowlist.md\`." ;;
+    esac
+
+    if [[ ! -f "$wiki_dir/$log_rel" ]]; then
+      local new_log
+      new_log="$(cat <<EOF
+# Changelog
+
+Chronological log of notable additions, decisions, and weekly reviews in \`jl-wiki\`.
+
+## $today
+- $log_bullet
+EOF
+)"
+      if ! write_wiki_file_atomic "$wiki_dir/$log_rel" "$new_log"; then
+        echo "Warning: failed to write jl-wiki file '$wiki_dir/$log_rel'; skipping jl-wiki sync." >&2
+        return 0
+      fi
+    else
+      local existing_log last_heading updated_log
+      existing_log="$(cat "$wiki_dir/$log_rel")"
+      last_heading="$(grep -E '^## [0-9]{4}-[0-9]{2}-[0-9]{2}$' "$wiki_dir/$log_rel" | tail -n 1 || true)"
+      if [[ "$last_heading" == "## $today" ]]; then
+        updated_log="$(printf '%s\n- %s' "$existing_log" "$log_bullet")"
+      else
+        updated_log="$(printf '%s\n\n## %s\n- %s' "$existing_log" "$today" "$log_bullet")"
+      fi
+      if ! write_wiki_file_atomic "$wiki_dir/$log_rel" "$updated_log"; then
+        echo "Warning: failed to write jl-wiki file '$wiki_dir/$log_rel'; skipping jl-wiki sync." >&2
+        return 0
+      fi
+    fi
+    touched+=("$log_rel")
+  fi
+
+  if (( ${#touched[@]} == 0 )); then
+    if [[ "$action" == "sync-wiki" ]]; then
+      echo "jl-wiki allowlist is already up to date ($wiki_dir/$allowlist_rel)."
+    fi
+    return 0
+  fi
+
+  local commit_msg
+  case "$action" in
+    add)        commit_msg="egress: sync allowlist (add $domain)" ;;
+    temp)       commit_msg="egress: sync allowlist (temp $domain)" ;;
+    remove)     commit_msg="egress: sync allowlist (remove $domain)" ;;
+    clear-temp) commit_msg="egress: sync allowlist (clear-temp)" ;;
+    sync-wiki)  commit_msg="egress: sync allowlist (sync-wiki)" ;;
+    *)          commit_msg="egress: sync allowlist" ;;
+  esac
+
+  local git_id_args=()
+  if ! git -C "$wiki_dir" config user.name >/dev/null 2>&1; then
+    git_id_args+=(-c "user.name=${SANDBOX_GIT_USER_NAME:-orca-sandbox}")
+  fi
+  if ! git -C "$wiki_dir" config user.email >/dev/null 2>&1; then
+    git_id_args+=(-c "user.email=${SANDBOX_GIT_USER_EMAIL:-orca-sandbox@local}")
+  fi
+
+  if git -C "$wiki_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+    if ! git -C "$wiki_dir" add -- "${touched[@]}"; then
+      echo "Warning: failed to stage jl-wiki allowlist files in '$wiki_dir'; skipping commit." >&2
+      return 0
+    fi
+    if ! git -C "$wiki_dir" ${git_id_args[@]+"${git_id_args[@]}"} commit --only -q -m "$commit_msg" -- "${touched[@]}"; then
+      echo "Warning: failed to commit jl-wiki allowlist update in '$wiki_dir'." >&2
+      return 0
+    fi
+  else
+    local unrelated_staged
+    unrelated_staged="$(git -C "$wiki_dir" diff --cached --name-only 2>/dev/null || true)"
+    if [[ -n "$unrelated_staged" ]]; then
+      echo "Warning: '$wiki_dir' has an unborn HEAD with unrelated staged files; skipping jl-wiki commit." >&2
+      return 0
+    fi
+    if ! git -C "$wiki_dir" add -- "${touched[@]}"; then
+      echo "Warning: failed to stage jl-wiki allowlist files in '$wiki_dir'; skipping commit." >&2
+      return 0
+    fi
+    if ! git -C "$wiki_dir" ${git_id_args[@]+"${git_id_args[@]}"} commit -q -m "$commit_msg"; then
+      echo "Warning: failed to create initial jl-wiki allowlist commit in '$wiki_dir'." >&2
+      return 0
+    fi
+  fi
+
+  echo "Synced jl-wiki allowlist ($wiki_dir/$allowlist_rel)."
+}
+
 add_domain_to_file() {
   local domain="$1"
   local target="$2"
   local label="$3"
   local header="$4"
+  local action="$5"
 
   if file_contains_domain "$BASE_FILE" "$domain"; then
     echo "'$domain' is already allowed in baseline ($BASE_FILE)."
@@ -159,6 +443,7 @@ add_domain_to_file() {
   write_file_atomic "$target" "$header" "$updated"
   echo "Added '$domain' to $label ($target)."
   reload_squid
+  sync_wiki_allowlist "$action" "$domain"
 }
 
 cmd_add() {
@@ -172,7 +457,8 @@ cmd_add() {
     "$domain" \
     "$ALLOWED_FILE" \
     "persistent allowlist" \
-    "# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)"
+    "# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
+    "add"
 }
 
 cmd_temp() {
@@ -186,7 +472,8 @@ cmd_temp() {
     "$domain" \
     "$TEMP_FILE" \
     "session-only allowlist" \
-    "# Session-only temporary egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)"
+    "# Session-only temporary egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
+    "temp"
 }
 
 cmd_remove() {
@@ -230,6 +517,7 @@ cmd_remove() {
   fi
 
   reload_squid
+  sync_wiki_allowlist "remove" "$domain"
 }
 
 cmd_clear_temp() {
@@ -243,6 +531,15 @@ cmd_clear_temp() {
     ""
   echo "Cleared session-only allowlist ($TEMP_FILE)."
   reload_squid
+  sync_wiki_allowlist "clear-temp"
+}
+
+cmd_sync_wiki() {
+  if [[ $# -ne 0 ]]; then
+    echo "Usage: ./scripts/allow-domain.sh sync-wiki" >&2
+    exit 1
+  fi
+  sync_wiki_allowlist "sync-wiki"
 }
 
 cmd_list() {
@@ -348,6 +645,7 @@ main() {
     list)       cmd_list "$@" ;;
     blocked)    cmd_blocked "$@" ;;
     clear-temp) cmd_clear_temp "$@" ;;
+    sync-wiki)  cmd_sync_wiki "$@" ;;
     reload)     cmd_reload "$@" ;;
     -h|--help|help) usage ;;
     *)
