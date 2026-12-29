@@ -177,7 +177,8 @@ RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' > /etc/profi
 RUN curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
 
 # Pre-install workspace-mcp (with PySocks so httplib2 honors HTTP_PROXY/HTTPS_PROXY)
-# outside /home/${SANDBOX_USER} so it persists across home volume resets and runs 100%
+# and google-health-mcp (read-only Google Health API stdio MCP with local SQLite cache)
+# outside /home/${SANDBOX_USER} so they persist across home volume resets and run 100%
 # offline over stdio inside Squid-locked containers.
 RUN mkdir -p /opt/uv-tools /opt/uv-python \
     && UV_TOOL_DIR=/opt/uv-tools \
@@ -185,9 +186,14 @@ RUN mkdir -p /opt/uv-tools /opt/uv-python \
        UV_PYTHON_INSTALL_DIR=/opt/uv-python \
        UV_CACHE_DIR=/tmp/uv-cache \
        uv tool install --with pysocks workspace-mcp \
+    && UV_TOOL_DIR=/opt/uv-tools \
+       UV_TOOL_BIN_DIR=/usr/local/bin \
+       UV_PYTHON_INSTALL_DIR=/opt/uv-python \
+       UV_CACHE_DIR=/tmp/uv-cache \
+       uv tool install google-health-mcp==1.15.0 \
     && rm -rf /tmp/uv-cache \
     && chmod -R a+rX /opt/uv-tools /opt/uv-python \
-    && chmod a+rx /usr/local/bin/workspace-mcp \
+    && chmod a+rx /usr/local/bin/workspace-mcp /usr/local/bin/google-health-mcp \
     && /opt/uv-tools/workspace-mcp/bin/python -c "import httplib2; assert httplib2.socks is not None"
 
 # Install compiled Taskwarrior 3.x binary and rc themes matching macOS TaskChampion SQLite format
@@ -266,9 +272,10 @@ RUN curl -fsSL https://antigravity.google/cli/install.sh | bash
 # Ensure bashrc loads user tool paths
 RUN echo 'export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"' >> "$HOME/.bashrc"
 
-# Verify pre-installed workspace-mcp and PySocks are usable by the unprivileged runtime user offline
+# Verify pre-installed workspace-mcp (with PySocks) and google-health-mcp are usable by the unprivileged runtime user offline
 RUN /usr/local/bin/workspace-mcp --help >/dev/null \
-    && /opt/uv-tools/workspace-mcp/bin/python -c "import httplib2; assert httplib2.socks is not None"
+    && /opt/uv-tools/workspace-mcp/bin/python -c "import httplib2; assert httplib2.socks is not None" \
+    && /usr/local/bin/google-health-mcp --version >/dev/null
 
 EXPOSE 6080 6769
 
