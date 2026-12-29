@@ -190,7 +190,7 @@ RUN mkdir -p /opt/uv-tools /opt/uv-python \
        UV_TOOL_BIN_DIR=/usr/local/bin \
        UV_PYTHON_INSTALL_DIR=/opt/uv-python \
        UV_CACHE_DIR=/tmp/uv-cache \
-       uv tool install google-health-mcp \
+       uv tool install google-health-mcp==1.15.0 \
     && rm -rf /tmp/uv-cache \
     && chmod -R a+rX /opt/uv-tools /opt/uv-python \
     && chmod a+rx /usr/local/bin/workspace-mcp /usr/local/bin/google-health-mcp \

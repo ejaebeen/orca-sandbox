@@ -467,6 +467,11 @@ class PersonalProfileTests(unittest.TestCase):
             agy_cfg["mcpServers"]["google-workspace"]["env"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
             str(self.home / ".config" / "personal-mcp"),
         )
+        self.assertIn("google-health", agy_cfg["mcpServers"])
+        self.assertEqual(
+            agy_cfg["mcpServers"]["google-health"]["env"]["GOOGLE_HEALTH_MCP_CONFIG_DIR"],
+            str(self.home / ".config" / "personal-mcp-health"),
+        )
 
         oc_cfg = json.loads(oc_path.read_text(encoding="utf-8"))
         self.assertEqual(oc_cfg["provider"], {"ollama": {"name": "Ollama Host"}})
@@ -475,6 +480,12 @@ class PersonalProfileTests(unittest.TestCase):
             oc_cfg["mcp"]["servers"]["google-workspace"]["environment"]["WORKSPACE_MCP_CREDENTIALS_DIR"],
             str(self.home / ".config" / "personal-mcp"),
         )
+        self.assertIn("google-health", oc_cfg["mcp"]["servers"])
+        self.assertEqual(
+            oc_cfg["mcp"]["servers"]["google-health"]["environment"]["GOOGLE_HEALTH_MCP_CONFIG_DIR"],
+            str(self.home / ".config" / "personal-mcp-health"),
+        )
+        self.assertFalse(oc_cfg["mcp"]["servers"]["google-health"]["enabled"])
 
 
 if __name__ == "__main__":
