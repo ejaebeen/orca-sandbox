@@ -29,7 +29,7 @@ TEMP_EXPIRY_FILE="$CONFIG_DIR/temp-domains-expiry.txt"
 
 ALLOWED_HEADER="# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)"
 TEMP_HEADER="# Temporary egress domains for orca-personal (auto-expire; gitignored; managed via scripts/allow-domain.sh)"
-TEMP_EXPIRY_HEADER="# Expiry dates (YYYY-MM-DD) for temporary egress domains (gitignored; managed via scripts/allow-domain.sh)"
+TEMP_EXPIRY_HEADER="# Expiry dates (YYYY-MM-DD, UTC) for temporary egress domains (gitignored; managed via scripts/allow-domain.sh)"
 
 LAST_PRUNED_COUNT=0
 
@@ -117,23 +117,24 @@ validate_ttl_days() {
     echo "Error: EGRESS_TEMP_TTL_DAYS must be a non-negative integer (got '$TEMP_TTL_DAYS')." >&2
     exit 1
   fi
+  TEMP_TTL_DAYS="$((10#$TEMP_TTL_DAYS))"
 }
 
 today_date() {
-  date +%Y-%m-%d
+  date -u +%Y-%m-%d
 }
 
 compute_expiry_date() {
-  local days="$1"
+  local days=$((10#$1))
   local result=""
-  if result="$(date -v+"${days}d" +%Y-%m-%d 2>/dev/null)"; then
+  if result="$(date -u -v+"${days}d" +%Y-%m-%d 2>/dev/null)"; then
     printf '%s\n' "$result"
-  elif result="$(date -d "+${days} days" +%Y-%m-%d 2>/dev/null)"; then
+  elif result="$(date -u -d "+${days} days" +%Y-%m-%d 2>/dev/null)"; then
     printf '%s\n' "$result"
   else
     local target_epoch
-    target_epoch=$(( $(date +%s) + days * 86400 ))
-    date -d "@${target_epoch}" +%Y-%m-%d
+    target_epoch=$(( $(date -u +%s) + days * 86400 ))
+    date -u -d "@${target_epoch}" +%Y-%m-%d
   fi
 }
 
@@ -153,11 +154,6 @@ read_expiry_entries() {
       }
     ' "$TEMP_EXPIRY_FILE" | LC_ALL=C sort
   fi
-}
-
-get_temp_expiry() {
-  local domain="$1"
-  read_expiry_entries | awk -v d="$domain" '$1 == d { print $2; exit }'
 }
 
 set_temp_expiry() {

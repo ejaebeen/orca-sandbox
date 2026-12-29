@@ -534,21 +534,23 @@ rm -rf "$TMP_BLOCKED"
 
 # --- 14. Temporary domain expiry tests (ORCASBX-13) ---
 future_date() {
-  local days="$1"
-  if date -v+"${days}d" +%Y-%m-%d 2>/dev/null; then
+  local days=$((10#$1))
+  if date -u -v+"${days}d" +%Y-%m-%d 2>/dev/null; then
     return 0
-  elif date -d "+${days} days" +%Y-%m-%d 2>/dev/null; then
+  elif date -u -d "+${days} days" +%Y-%m-%d 2>/dev/null; then
     return 0
   else
-    date -d "@$(( $(date +%s) + days * 86400 ))" +%Y-%m-%d
+    date -u -d "@$(( $(date -u +%s) + days * 86400 ))" +%Y-%m-%d
   fi
 }
 
 RELOAD_SCRIPT="$REPO_ROOT/scripts/egress-reload.sh"
 TMP_EXP="$(mktemp -d)"
 cp "$REPO_ROOT/config/base-domains.txt" "$TMP_EXP/"
+TODAY_UTC="$(date -u +%Y-%m-%d)"
 EXP_D7="$(future_date 7)"
 EXP_D3="$(future_date 3)"
+EXP_D8="$(future_date 8)"
 EXP_D10="$(future_date 10)"
 exp_has() { grep -Fxq "$2" "$TMP_EXP/$1" 2>/dev/null; }
 exp_run() { EGRESS_CONFIG_DIR="$TMP_EXP" "$SCRIPT" "$@" >/dev/null 2>&1; }
@@ -564,6 +566,11 @@ EGRESS_TEMP_TTL_DAYS=3 exp_run temp custom-ttl.example.com
 exp_has temp-domains-expiry.txt "custom-ttl.example.com $EXP_D3" \
   && ok "expiry: EGRESS_TEMP_TTL_DAYS=3 stamps +3 days" \
   || fail "expiry: EGRESS_TEMP_TTL_DAYS=3 stamps +3 days"
+
+EGRESS_TEMP_TTL_DAYS=08 exp_run temp leading-zero-ttl.example.com
+exp_has temp-domains-expiry.txt "leading-zero-ttl.example.com $EXP_D8" \
+  && ok "expiry: EGRESS_TEMP_TTL_DAYS=08 avoids octal error and stamps +8 days" \
+  || fail "expiry: EGRESS_TEMP_TTL_DAYS=08 avoids octal error and stamps +8 days"
 
 EGRESS_TEMP_TTL_DAYS=abc exp_run temp bad-ttl1.example.com \
   && fail "expiry: rejects non-numeric EGRESS_TEMP_TTL_DAYS" \
@@ -601,7 +608,7 @@ grep -Fq "default-ttl.example.com  (expires $EXP_D10)" <<<"$list_out" \
 printf '%s\n' "expired-past.example.com" "expired-today.example.com" >> "$TMP_EXP/temp-domains.txt"
 printf '%s\n' \
   "expired-past.example.com 2020-01-01" \
-  "expired-today.example.com $TODAY" \
+  "expired-today.example.com $TODAY_UTC" \
   "orphan.example.com $EXP_D7" >> "$TMP_EXP/temp-domains-expiry.txt"
 list_out="$(EGRESS_CONFIG_DIR="$TMP_EXP" "$SCRIPT" list 2>&1)"
 ! exp_has temp-domains.txt expired-past.example.com \
@@ -627,7 +634,7 @@ exp_run add persist-after-prune.example.com
 # Prune via temp (including EGRESS_TEMP_TTL_DAYS=0 stamping today then pruned on next temp)
 EGRESS_TEMP_TTL_DAYS=0 exp_run temp zero-ttl.example.com
 exp_has temp-domains.txt zero-ttl.example.com \
-  && exp_has temp-domains-expiry.txt "zero-ttl.example.com $TODAY" \
+  && exp_has temp-domains-expiry.txt "zero-ttl.example.com $TODAY_UTC" \
   && ok "expiry: EGRESS_TEMP_TTL_DAYS=0 stamps today" \
   || fail "expiry: EGRESS_TEMP_TTL_DAYS=0 stamps today"
 exp_run temp trigger-prune.example.com
@@ -687,20 +694,32 @@ EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=1
   && ok "expiry: wiki sync updates expiry date and commits when temp domain is refreshed" \
   || fail "expiry: wiki sync updates expiry date and commits when temp domain is refreshed"
 
-printf '%s\n' "wiki-expired.example.com" >> "$TMP_EXP/temp-domains.txt"
-printf '%s\n' "wiki-expired.example.com 2020-01-01" >> "$TMP_EXP/temp-domains-expiry.txt"
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=7 "$SCRIPT" temp wiki-expired.example.com >/dev/null 2>&1
+grep -Fq "\`wiki-expired.example.com\` (expires $EXP_D7)" "$EXP_WIKI_NOTE" \
+  && ok "expiry: wiki-expired domain added and synced to jl-wiki before pruning" \
+  || fail "expiry: wiki-expired domain added and synced to jl-wiki before pruning"
+awk '{ if ($1 == "wiki-expired.example.com") print $1 " 2020-01-01"; else print }' \
+  "$TMP_EXP/temp-domains-expiry.txt" > "$TMP_EXP/temp-domains-expiry.txt.tmp"
+mv "$TMP_EXP/temp-domains-expiry.txt.tmp" "$TMP_EXP/temp-domains-expiry.txt"
 before_c="$(wiki_commits "$TMP_EXP_WIKI")"
+before_l="$(log_lines "$TMP_EXP_WIKI")"
 EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" "$SCRIPT" list >/dev/null 2>&1
-! grep -Fq '`wiki-expired.example.com`' "$EXP_WIKI_NOTE" \
+after_c="$(wiki_commits "$TMP_EXP_WIKI")"
+after_l="$(log_lines "$TMP_EXP_WIKI")"
+[[ "$after_c" -eq "$((before_c + 1))" && "$after_l" -eq "$((before_l + 1))" ]] \
+  && ! grep -Fq '`wiki-expired.example.com`' "$EXP_WIKI_NOTE" \
   && grep -Fq "\`wiki-temp.example.com\` (expires $EXP_D10)" "$EXP_WIKI_NOTE" \
+  && grep -Fq 'pruned expired temporary domains' "$TMP_EXP_WIKI/log.md" \
   && ok "expiry: list pruning updates jl-wiki allowlist note" \
-  || fail "expiry: list pruning updates jl-wiki allowlist note"
+  || fail "expiry: list pruning updates jl-wiki allowlist note (commits $before_c->$after_c, log $before_l->$after_l)"
 
-# 14f. Container-side scripts/egress-reload.sh --init expiry filtering
+# 14f. Container-side scripts/egress-reload.sh expiry filtering and --if-changed
 TMP_RELOAD="$(mktemp -d)"
+SQUID_LOG="$TMP_RELOAD/squid.log"
 FAKE_SQUID="$TMP_RELOAD/fake-squid"
 cat > "$FAKE_SQUID" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SQUID_LOG:-/dev/null}"
 exit 0
 EOF
 chmod 755 "$FAKE_SQUID"
@@ -716,9 +735,9 @@ printf '%s\n' \
 printf '%s\n' \
   "active.example.com $EXP_D7" \
   "expired-past.example.com 2020-01-01" \
-  "expired-today.example.com $TODAY" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+  "expired-today.example.com $TODAY_UTC" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
 
-EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
   EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
   "$RELOAD_SCRIPT" --init >/dev/null 2>&1
 rc=$?
@@ -731,6 +750,50 @@ if [[ "$rc" -eq 0 ]] \
   ok "egress-reload: keeps persistent, active temp, and legacy unstamped; drops expired (past/today)"
 else
   fail "egress-reload: keeps persistent, active temp, and legacy unstamped; drops expired (rc=$rc)"
+fi
+
+# --if-changed skips parse/reconfigure when compiled ACL is unchanged
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 && ! -s "$SQUID_LOG" ]]; then
+  ok "egress-reload: --if-changed skips squid parse/reconfigure when ACL unchanged"
+else
+  fail "egress-reload: --if-changed skips squid parse/reconfigure when ACL unchanged (rc=$rc, log='$(cat "$SQUID_LOG")')"
+fi
+
+# --if-changed reconfigures Squid when an entry expires and ACL changes
+awk '{ if ($1 == "active.example.com") print $1 " 2020-01-01"; else print }' \
+  "$TMP_RELOAD/cfg/temp-domains-expiry.txt" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt.tmp"
+mv "$TMP_RELOAD/cfg/temp-domains-expiry.txt.tmp" "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+   && ! grep -Fxq "active.example.com" "$RELOAD_ACL" \
+   && grep -Fq -- "-k parse" "$SQUID_LOG" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: --if-changed updates ACL and reconfigures squid when changed"
+else
+  fail "egress-reload: --if-changed updates ACL and reconfigures squid when changed (rc=$rc, log='$(cat "$SQUID_LOG")')"
+fi
+
+# Explicit reload without --if-changed always runs parse/reconfigure even when unchanged
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+   && grep -Fq -- "-k parse" "$SQUID_LOG" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: explicit reload without --if-changed always reconfigures squid"
+else
+  fail "egress-reload: explicit reload without --if-changed always reconfigures squid (rc=$rc, log='$(cat "$SQUID_LOG")')"
 fi
 
 # Empty (0-byte) expiry sidecar keeps legacy temp entries allowed

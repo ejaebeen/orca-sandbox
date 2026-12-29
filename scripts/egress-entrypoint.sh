@@ -42,7 +42,7 @@ start_expiry_sweep() {
       sleep_pid=$!
       wait "$sleep_pid" || true
       sleep_pid=""
-      if ! "$EGRESS_RELOAD_BIN"; then
+      if ! "$EGRESS_RELOAD_BIN" --if-changed; then
         echo "[egress-proxy] Warning: periodic egress-reload sweep failed; continuing." >&2
       fi
     done

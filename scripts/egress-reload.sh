@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Compile dynamic allowlists from read-only host mount and reload Squid cleanly.
-# Usage: egress-reload.sh [--init]
+# Usage: egress-reload.sh [--init] [--if-changed]
 set -euo pipefail
 
 CONFIG_DIR="${EGRESS_CONFIG_DIR:-/etc/squid/config}"
@@ -9,12 +9,25 @@ SQUID_CONF="${EGRESS_SQUID_CONF:-/etc/squid/squid.conf}"
 SQUID_BIN="${EGRESS_SQUID_BIN:-squid}"
 
 INIT_ONLY=0
-if [[ "${1:-}" == "--init" ]]; then
-  INIT_ONLY=1
-fi
+IF_CHANGED=0
+for arg in "$@"; do
+  case "$arg" in
+    --init) INIT_ONLY=1 ;;
+    --if-changed) IF_CHANGED=1 ;;
+    *)
+      echo "[egress-proxy] Error: unknown argument '$arg'. Usage: egress-reload.sh [--init] [--if-changed]" >&2
+      exit 1
+      ;;
+  esac
+done
 
 ACL_DIR="$(dirname "$DYNAMIC_ACL")"
 mkdir -p "$ACL_DIR"
+LOCK_FILE="$ACL_DIR/.egress-reload.lock"
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  flock 9
+fi
 TMP_ACL="$(mktemp "$ACL_DIR/dynamic-domains.acl.XXXXXX")"
 BACKUP_ACL=""
 cleanup() {
@@ -28,7 +41,7 @@ trap cleanup EXIT
 ALLOWED_FILE="$CONFIG_DIR/allowed-domains.txt"
 TEMP_FILE="$CONFIG_DIR/temp-domains.txt"
 TEMP_EXPIRY_FILE="$CONFIG_DIR/temp-domains-expiry.txt"
-TODAY="$(date +%Y-%m-%d)"
+TODAY="$(date -u +%Y-%m-%d)"
 
 # Collect non-empty, non-comment entries from gitignored host allowlists if present.
 # Persistent entries are always kept. Temporary entries are dropped when they have
@@ -107,12 +120,16 @@ if [[ ! -s "$TMP_ACL" ]]; then
   echo ".invalid" > "$TMP_ACL"
 fi
 
+chmod 644 "$TMP_ACL"
+if [[ "$IF_CHANGED" == "1" && "$INIT_ONLY" == "0" && -f "$DYNAMIC_ACL" ]] && cmp -s "$TMP_ACL" "$DYNAMIC_ACL"; then
+  exit 0
+fi
+
 if [[ -f "$DYNAMIC_ACL" ]]; then
   BACKUP_ACL="$(mktemp "$ACL_DIR/dynamic-domains.acl.bak.XXXXXX")"
   cp -p "$DYNAMIC_ACL" "$BACKUP_ACL"
 fi
 
-chmod 644 "$TMP_ACL"
 mv "$TMP_ACL" "$DYNAMIC_ACL"
 
 # Validate configuration before applying live reload; restore previous ACL on failure
