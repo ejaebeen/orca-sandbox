@@ -301,6 +301,9 @@ request-domain www.example.com --reason "Fetch test page" --temp   # or --perman
 #  dedupe, invalid-input rejection, and the approve flow)
 ./tests/test_request_domain.sh
 
+# Hermetic unit tests for weekly encrypted backup script (mock docker/restic/rclone shims)
+./tests/test_backup_personal.sh
+
 # Live end-to-end acceptance checks in a disposable compose project (torn down automatically).
 # Uses non-colliding container names, host ports, and a temp config dir so it can run safely
 # alongside live running orca-sandbox / orca-personal / jl-personal stacks.
@@ -325,6 +328,109 @@ Because `~/jl-wiki` is mounted `:rw` into `orca-personal`, periodically snapshot
 ```
 
 *(Optional)* Schedule daily backups on macOS via `launchd` (`~/Library/LaunchAgents/local.jl-wiki.backup.plist`) calling `/path/to/orca-sandbox/scripts/backup-jl-wiki.sh`.
+
+### Weekly Encrypted Offsite Backup (`scripts/backup-personal.sh`)
+
+To survive a Mac Studio failure or accidental Docker volume wipe without exposing secrets in plaintext, `scripts/backup-personal.sh` pushes a client-side AES-256 encrypted, deduplicated `restic` snapshot over `rclone` to your **personal** Google Drive.
+
+- **Included:**
+  - Verified `git bundle` of `~/jl-wiki`
+  - Host config/secrets: `.env`, `profiles/<PERSONAL_USER>/`, `config/{allowed,temp}-domains*.txt`
+  - Optional host `~/.taskrc` and `~/.config/google-health-mcp/`
+  - Docker volumes `orca_taskchampion_data` and `orca_personal_home` (preserving `.orca/`, Telegram `bots.enc`, pairing keys, `profile-state.db`, `google_health.db`, and SQLite `-wal`/`-shm` sidecars)
+- **Excluded:**
+  - Reproducible caches & bloat in `orca_personal_home` (`.cache`, `github/jl-agent-kit`, bind-mounted `jl-wiki`, `.npm`, `orcad-artifacts`, Electron/browser caches, `*.log`, `*.tmp`, `*.swp`)
+  - `itsaplan` Postgres/MinIO volumes and throwaway `orca_sandbox_home` (hard-guarded)
+- **Consistency & safety:**
+  - All fail-fast checks (`restic`, `rclone`, `RESTIC_REPOSITORY`, passphrase, Docker daemon, volumes, `jl-wiki` git repo, and `restic cat config`) run **before** stopping any container.
+  - Running `orca-personal` and `taskchampion-sync` containers are stopped only for snapshot capture and restarted immediately afterward; an `EXIT` trap guarantees container restart (in reverse order) and deletion of the `0700` temp staging directory even on failure or interrupt.
+  - Volume archives are written as uncompressed `.tar` files so `restic`'s content-defined chunking deduplicates weekly snapshots efficiently.
+
+#### One-Time Host Setup
+
+1. **Install `restic` and `rclone`:**
+   ```bash
+   brew install restic rclone
+   ```
+2. **Configure `rclone` on your PERSONAL Google Drive account:**
+   > **Security warning:** Create the `rclone` remote (e.g. `gdrive-personal`) using your **personal** Google account — **never** use the dedicated agent/bot Google account, and never place backup credentials or `rclone.conf` inside `orca-personal`.
+   ```bash
+   rclone config
+   # Name: gdrive-personal, Type: drive, Scope: drive.file (recommended least-privilege)
+   ```
+3. **Store your restic passphrase in macOS Keychain** *(also save a copy in your password manager — losing it makes backups unrecoverable)*:
+   ```bash
+   security add-generic-password -a orca-personal -s orca-personal-restic -w
+   ```
+4. **Configure `.env`** (see `.env.example` for optional overrides):
+   ```ini
+   RESTIC_REPOSITORY=rclone:gdrive-personal:backups/orca-personal
+   RESTIC_PASSWORD_COMMAND=security find-generic-password -a orca-personal -s orca-personal-restic -w
+   BACKUP_KEEP_WEEKLY=8
+   BACKUP_KEEP_MONTHLY=6
+   ```
+5. **Initialize the encrypted repository once:**
+   ```bash
+   set -a && source .env && set +a
+   restic init
+   ```
+6. **Verify with `--dry-run`, then run your first backup:**
+   ```bash
+   ./scripts/backup-personal.sh --dry-run
+   ./scripts/backup-personal.sh
+   ```
+
+#### Install Weekly Sunday `launchd` Schedule
+
+Render `config/launchd/local.orca-personal.backup.plist.example` with your local paths (keeps the repo free of machine-specific home-directory paths):
+
+```bash
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+sed -e "s|__REPO_DIR__|$PWD|g" -e "s|__HOME_DIR__|$HOME|g" \
+  config/launchd/local.orca-personal.backup.plist.example \
+  > "$HOME/Library/LaunchAgents/local.orca-personal.backup.plist"
+chmod 600 "$HOME/Library/LaunchAgents/local.orca-personal.backup.plist"
+plutil -lint "$HOME/Library/LaunchAgents/local.orca-personal.backup.plist"
+
+launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.orca-personal.backup.plist"
+# Optional immediate test run:
+launchctl kickstart -k "gui/$(id -u)/local.orca-personal.backup"
+```
+
+*Keychain note:* On the first `launchd` run, macOS may prompt once for `security` access to the Keychain item — click **Always Allow**. If the Mac runs headless with a locked login keychain, switch `RESTIC_PASSWORD_COMMAND` to `RESTIC_PASSWORD_FILE` pointing at a `chmod 600` passphrase file outside the repo.
+
+#### Restore Verification Walkthrough
+
+Test restores periodically so you know your backups actually decrypt and unpack cleanly:
+
+```bash
+# 1. Load RESTIC_REPOSITORY / RESTIC_PASSWORD_COMMAND (or export them directly)
+set -a && source .env && set +a
+
+# 2. List snapshots and restore latest into an isolated 0700 temp directory
+restic snapshots
+RESTORE_DIR="$(mktemp -d)" && chmod 700 "$RESTORE_DIR"
+restic restore latest --target "$RESTORE_DIR"
+
+# 3. Test-clone the jl-wiki git bundle and verify its integrity
+git clone "$RESTORE_DIR/jl-wiki/jl-wiki.bundle" "$RESTORE_DIR/jl-wiki-test-clone"
+git -C "$RESTORE_DIR/jl-wiki-test-clone" bundle verify "$RESTORE_DIR/jl-wiki/jl-wiki.bundle"
+
+# 4. Inspect host configs and Docker volume archives
+ls -la "$RESTORE_DIR/host" "$RESTORE_DIR/host/config" "$RESTORE_DIR/host/profiles"
+tar -tf "$RESTORE_DIR/volumes/orca_taskchampion_data.tar" | head -n 20
+tar -tf "$RESTORE_DIR/volumes/orca_personal_home.tar" | head -n 20
+
+# 5. (Full volume restore only — stop containers first!)
+# docker compose -f docker-compose.yml -f docker-compose.personal.yml stop orca-personal taskchampion-sync
+# docker run --rm -i --user 0:0 --network none -v orca-sandbox_orca_taskchampion_data:/vol orca-sandbox-orca-personal \
+#   tar --numeric-owner -xpf - -C /vol < "$RESTORE_DIR/volumes/orca_taskchampion_data.tar"
+# docker run --rm -i --user 0:0 --network none -v orca-sandbox_orca_personal_home:/vol orca-sandbox-orca-personal \
+#   tar --numeric-owner -xpf - -C /vol < "$RESTORE_DIR/volumes/orca_personal_home.tar"
+
+# 6. Always remove plaintext restored secrets when done verifying
+rm -rf -- "$RESTORE_DIR"
+```
 
 ## Useful Commands
 
