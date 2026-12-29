@@ -147,6 +147,26 @@ The image pre-installs `workspace-mcp` outside `/home/${PERSONAL_USER}` (at `/op
 
 *(When `/seed/personal-profile` is absent or empty, `apply-personal-profile.py` is a clean no-op. Malformed JSON or invalid manifest fields fail fast before `sync.py` runs.)*
 
+#### Optional: Read-Only Google Health / Fitbit MCP (`google-health-mcp`)
+
+The image also pre-installs [`google-health-mcp`](https://pypi.org/project/google-health-mcp/) at `/opt/uv-tools` (`/usr/local/bin/google-health-mcp`), which reads Fitbit and Pixel Watch metrics from the Google Health API (`https://health.googleapis.com/`, already allowlisted in `config/base-domains.txt`) into a local SQLite cache. It is **read-only by default** (write tools/scopes are disabled unless `GOOGLE_HEALTH_MCP_WRITE` is set).
+
+1. In Google Cloud Console (reuse the same GCP project and Desktop `client_secret.json` used for your Google account — **not** a separate bot account if your Fitbit data lives on your main account), enable the **Google Health API**.
+2. On **Google Auth Platform → Data Access**, add the `.readonly` Google Health scopes (`activity_and_fitness.readonly`, `health_metrics_and_measurements.readonly`, `sleep.readonly`, `nutrition.readonly`, `ecg.readonly`, `irn.readonly`, `settings.readonly`, `profile.readonly`, `location.readonly`). Keep the publishing status **In Production** so refresh tokens do not expire after 7 days.
+3. Copy your Desktop OAuth client JSON into an isolated credentials directory inside `orca-personal` so tokens never collide with `google-workspace` (`~/.config/personal-mcp`):
+   ```bash
+   mkdir -p ~/.config/personal-mcp-health
+   chmod 700 ~/.config/personal-mcp-health
+   cp ~/.config/personal-mcp/client_secret.json ~/.config/personal-mcp-health/google_client.json
+   chmod 600 ~/.config/personal-mcp-health/google_client.json
+   ```
+4. Authorize once (listens temporarily on `localhost:8081` during login) and verify with `doctor`:
+   ```bash
+   GOOGLE_HEALTH_MCP_CONFIG_DIR=~/.config/personal-mcp-health google-health-mcp auth
+   GOOGLE_HEALTH_MCP_CONFIG_DIR=~/.config/personal-mcp-health google-health-mcp doctor
+   ```
+5. Enable the `google-health` entry in your `profiles/<user>/agy/mcp_config.json` and `profiles/<user>/opencode/mcp.json` (`"enabled": true` in OpenCode; templates are in `profiles/example/`).
+
 ### Migrating an Existing `/home/sandbox` Personal Volume
 
 If you previously ran `orca-personal` with the hardcoded `sandbox` user (`/home/sandbox`), migrate the existing persistent volume before starting the `jl-personal` container:

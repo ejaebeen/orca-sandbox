@@ -26,3 +26,6 @@ generativelanguage.googleapis.com
 # --- Google Gmail & Calendar APIs ---
 gmail.googleapis.com
 calendar-json.googleapis.com
+
+# --- Google Health API (Fitbit / Pixel Watch) ---
+health.googleapis.com

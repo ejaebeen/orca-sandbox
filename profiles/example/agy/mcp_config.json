@@ -12,6 +12,13 @@
         "WORKSPACE_MCP_CREDENTIALS_DIR": "~/.config/personal-mcp",
         "GOOGLE_CLIENT_SECRET_PATH": "~/.config/personal-mcp/client_secret.json"
       }
+    },
+    "google-health": {
+      "command": "/usr/local/bin/google-health-mcp",
+      "args": [],
+      "env": {
+        "GOOGLE_HEALTH_MCP_CONFIG_DIR": "~/.config/personal-mcp-health"
+      }
     }
   }
 }

@@ -15,6 +15,16 @@
           "GOOGLE_CLIENT_SECRET_PATH": "~/.config/personal-mcp/client_secret.json"
         },
         "enabled": true
+      },
+      "google-health": {
+        "type": "local",
+        "command": [
+          "/usr/local/bin/google-health-mcp"
+        ],
+        "environment": {
+          "GOOGLE_HEALTH_MCP_CONFIG_DIR": "~/.config/personal-mcp-health"
+        },
+        "enabled": false
       }
     }
   }
