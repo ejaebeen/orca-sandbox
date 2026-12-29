@@ -48,6 +48,8 @@ Environment overrides:
   EGRESS_CONFIG_DIR        Host config directory (default: <repo>/config)
   JL_WIKI_PATH             Local-only jl-wiki Git repo path (default: $HOME/jl-wiki; skipped when EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH)
   EGRESS_WIKI_SYNC         Set to 0 to disable automatic jl-wiki syncing (default: 1)
+  EGRESS_BLOCKED_PER_HOST_LIMIT  Max lines per host in 'blocked' recent view (default: 3)
+  EGRESS_BLOCKED_LOG_FILE        Read Squid access log from path or '-' (stdin) instead of Docker (for testing/offline analysis)
 EOF
 }
 
@@ -570,6 +572,155 @@ cmd_list() {
   print_tier "Temporary / Session-only (gitignored)" "$TEMP_FILE"
 }
 
+# Render deduped blocked-domain summary and recent requests from Squid access log lines on stdin.
+# Usage: render_blocked_report <limit> <per_host_limit> <now_override> <source_label>
+render_blocked_report() {
+  local limit="$1"
+  local per_host_limit="$2"
+  local now_override="$3"
+  local source_label="$4"
+
+  local raw_denied
+  raw_denied="$(tail -n 20000 | awk '$4 ~ /TCP_DENIED\/403/ { print }')"
+
+  if [[ -z "$raw_denied" ]]; then
+    echo "No blocked requests recorded in ${source_label}."
+    return 0
+  fi
+
+  echo "=== Blocked Domains Summary (count  denials/min  last-seen                         host) ==="
+  printf '%s\n' "$raw_denied" | awk -v now_override="$now_override" '
+    function extract_host(raw,    h) {
+      h = tolower(raw)
+      sub(/^https?:\/\//, "", h)
+      sub(/[\/?].*$/, "", h)
+      sub(/:[0-9]+$/, "", h)
+      return h
+    }
+    function fmt_utc(ts,    sec, z, era, doe, yoe, y, doy, mp, d, m, hh, mm, ss) {
+      sec = int(ts)
+      ss = sec % 60; sec = int(sec / 60)
+      mm = sec % 60; sec = int(sec / 60)
+      hh = sec % 24; z = int(sec / 24)
+      z += 719468
+      era = int((z >= 0 ? z : z - 146096) / 146097)
+      doe = z - era * 146097
+      yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+      y = yoe + era * 400
+      doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+      mp = int((5 * doy + 2) / 153)
+      d = doy - int((153 * mp + 2) / 5) + 1
+      m = mp + (mp < 10 ? 3 : -9)
+      if (m <= 2) y += 1
+      return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, hh, mm, ss)
+    }
+    function fmt_age(sec) {
+      if (sec < 0) sec = 0
+      if (sec < 60) return sprintf("%ds ago", int(sec))
+      if (sec < 3600) return sprintf("%dm ago", int(sec / 60))
+      if (sec < 86400) return sprintf("%dh ago", int(sec / 3600))
+      return sprintf("%dd ago", int(sec / 86400))
+    }
+    {
+      h = extract_host($7)
+      if (h == "") next
+      counts[h]++
+      if ($1 ~ /^[0-9]+(\.[0-9]+)?$/) {
+        ts = $1 + 0
+        if (!has_ts[h] || ts < first_ts[h]) first_ts[h] = ts
+        if (!has_ts[h] || ts > last_ts[h]) last_ts[h] = ts
+        has_ts[h] = 1
+        if (!has_global_ts || ts > global_max_ts) {
+          global_max_ts = ts
+          has_global_ts = 1
+        }
+      }
+    }
+    END {
+      ref_now = (now_override != "" ? now_override + 0 : global_max_ts)
+      if (has_global_ts && ref_now < global_max_ts) ref_now = global_max_ts
+      for (h in counts) {
+        if (has_ts[h]) {
+          span_sec = ref_now - first_ts[h]
+          if (span_sec < 60) span_sec = 60
+          rate = sprintf("%.1f", counts[h] / (span_sec / 60.0))
+          last_seen = sprintf("%s (%s)", fmt_utc(last_ts[h]), fmt_age(ref_now - last_ts[h]))
+        } else {
+          rate = "n/a"
+          last_seen = "unknown"
+        }
+        printf "%6d  %11s  %-32s  %s\n", counts[h], rate, last_seen, h
+      }
+    }
+  ' | LC_ALL=C sort -k1,1nr -k2,2nr
+
+  echo ""
+  echo "=== Recent Blocked Requests (last $limit, max $per_host_limit per host) ==="
+  printf '%s\n' "$raw_denied" | awk -v limit="$limit" -v per_host_limit="$per_host_limit" '
+    function extract_host(raw,    h) {
+      h = tolower(raw)
+      sub(/^https?:\/\//, "", h)
+      sub(/[\/?].*$/, "", h)
+      sub(/:[0-9]+$/, "", h)
+      return h
+    }
+    function fmt_utc(ts,    sec, z, era, doe, yoe, y, doy, mp, d, m, hh, mm, ss) {
+      sec = int(ts)
+      ss = sec % 60; sec = int(sec / 60)
+      mm = sec % 60; sec = int(sec / 60)
+      hh = sec % 24; z = int(sec / 24)
+      z += 719468
+      era = int((z >= 0 ? z : z - 146096) / 146097)
+      doe = z - era * 146097
+      yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+      y = yoe + era * 400
+      doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+      mp = int((5 * doy + 2) / 153)
+      d = doy - int((153 * mp + 2) / 5) + 1
+      m = mp + (mp < 10 ? 3 : -9)
+      if (m <= 2) y += 1
+      return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, hh, mm, ss)
+    }
+    {
+      h = extract_host($7)
+      if (h == "") next
+      n++
+      ts[n] = $1
+      method[n] = $6
+      status[n] = $4
+      target[n] = $7
+      hosts[n] = h
+    }
+    END {
+      kept = 0
+      omitted = 0
+      for (i = n; i >= 1; i--) {
+        h = hosts[i]
+        if (seen[h] < per_host_limit) {
+          seen[h]++
+          kept++
+          keep_idx[kept] = i
+          if (kept >= limit) break
+        } else {
+          omitted++
+        }
+      }
+      for (j = kept; j >= 1; j--) {
+        idx = keep_idx[j]
+        if (ts[idx] ~ /^[0-9]+(\.[0-9]+)?$/) {
+          ts_str = fmt_utc(ts[idx] + 0)
+        } else {
+          ts_str = ts[idx]
+        }
+        printf "%s  %-7s  %-14s  %s\n", ts_str, method[idx], status[idx], target[idx]
+      }
+      if (omitted > 0) {
+        printf "(capped at %d lines per host; %d additional lines omitted)\n", per_host_limit, omitted
+      }
+    }
+  '
+}
+
 cmd_blocked() {
   if [[ $# -gt 1 ]]; then
     echo "Usage: ./scripts/allow-domain.sh blocked [limit]" >&2
@@ -582,6 +733,31 @@ cmd_blocked() {
     exit 1
   fi
 
+  local per_host_limit="${EGRESS_BLOCKED_PER_HOST_LIMIT:-3}"
+  if [[ ! "$per_host_limit" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: EGRESS_BLOCKED_PER_HOST_LIMIT must be a positive integer (got '$per_host_limit')." >&2
+    exit 1
+  fi
+
+  local now_override="${EGRESS_BLOCKED_NOW:-}"
+  if [[ -n "$now_override" && ! "$now_override" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Error: EGRESS_BLOCKED_NOW must be a numeric epoch timestamp (got '$now_override')." >&2
+    exit 1
+  fi
+
+  local log_file="${EGRESS_BLOCKED_LOG_FILE:-}"
+  if [[ "$log_file" == "-" ]]; then
+    render_blocked_report "$limit" "$per_host_limit" "$now_override" "stdin"
+    return 0
+  elif [[ -n "$log_file" ]]; then
+    if [[ ! -f "$log_file" ]]; then
+      echo "Error: EGRESS_BLOCKED_LOG_FILE '$log_file' not found." >&2
+      exit 1
+    fi
+    render_blocked_report "$limit" "$per_host_limit" "$now_override" "'$log_file'" < "$log_file"
+    return 0
+  fi
+
   local running
   running="$(docker inspect -f '{{.State.Running}}' "$CONTAINER" 2>/dev/null || true)"
   if [[ "$running" != "true" ]]; then
@@ -589,36 +765,12 @@ cmd_blocked() {
     exit 1
   fi
 
-  local raw_denied
-  # Only scan the most recent log lines so lookups stay fast on long-running sidecars
-  raw_denied="$(docker exec "$CONTAINER" sh -c 'test -f /var/log/squid/access.log && tail -n 20000 /var/log/squid/access.log | grep -E "TCP_DENIED/403" || true')"
+  local effective_now
+  effective_now="${now_override:-$(date +%s)}"
 
-  if [[ -z "$raw_denied" ]]; then
-    echo "No blocked requests recorded in '$CONTAINER:/var/log/squid/access.log'."
-    return 0
-  fi
-
-  echo "=== Blocked Domains Summary (count  host) ==="
-  printf '%s\n' "$raw_denied" | awk '
-    {
-      target = $7
-      sub(/^https?:\/\//, "", target)
-      sub(/\/.*$/, "", target)
-      sub(/:[0-9]+$/, "", target)
-      if (target != "") counts[target]++
-    }
-    END {
-      for (h in counts) printf "%6d  %s\n", counts[h], h
-    }
-  ' | sort -rn
-
-  echo ""
-  echo "=== Recent Blocked Requests (last $limit) ==="
-  printf '%s\n' "$raw_denied" | tail -n "$limit" | awk '
-    {
-      printf "%s  %-7s  %-14s  %s\n", $1, $6, $4, $7
-    }
-  '
+  # Only scan the most recent log lines across rotated .1 + active log so lookups stay fast
+  docker exec "$CONTAINER" sh -c '{ test -f /var/log/squid/access.log.1 && tail -n 20000 /var/log/squid/access.log.1; test -f /var/log/squid/access.log && tail -n 20000 /var/log/squid/access.log; } | tail -n 20000 | grep -E "TCP_DENIED/403" || true' \
+    | render_blocked_report "$limit" "$per_host_limit" "$effective_now" "'$CONTAINER:/var/log/squid/access.log'"
 }
 
 cmd_reload() {
