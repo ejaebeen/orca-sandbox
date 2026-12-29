@@ -132,16 +132,20 @@ fi
 
 mv "$TMP_ACL" "$DYNAMIC_ACL"
 
-# Validate configuration before applying live reload; restore previous ACL on failure
-if ! "$SQUID_BIN" -k parse -f "$SQUID_CONF" >/dev/null 2>&1; then
-  echo "[egress-proxy] Squid configuration validation failed:" >&2
-  "$SQUID_BIN" -k parse -f "$SQUID_CONF" >&2 || true
+restore_backup_acl() {
   if [[ -n "$BACKUP_ACL" && -f "$BACKUP_ACL" ]]; then
     mv "$BACKUP_ACL" "$DYNAMIC_ACL"
     BACKUP_ACL=""
   else
     rm -f "$DYNAMIC_ACL"
   fi
+}
+
+# Validate configuration before applying live reload; restore previous ACL on failure
+if ! "$SQUID_BIN" -k parse -f "$SQUID_CONF" >/dev/null 2>&1; then
+  echo "[egress-proxy] Squid configuration validation failed:" >&2
+  "$SQUID_BIN" -k parse -f "$SQUID_CONF" >&2 || true
+  restore_backup_acl
   exit 1
 fi
 
@@ -149,6 +153,7 @@ if [[ "$INIT_ONLY" == "0" ]]; then
   "$SQUID_BIN" -k reconfigure -f "$SQUID_CONF" >/dev/null 2>&1 || {
     echo "[egress-proxy] Squid live reload failed:" >&2
     "$SQUID_BIN" -k reconfigure -f "$SQUID_CONF" >&2 || true
+    restore_backup_acl
     exit 1
   }
 fi

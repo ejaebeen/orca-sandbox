@@ -753,6 +753,9 @@ cmd_sync_wiki() {
     exit 1
   fi
   prune_expired_temp
+  if (( LAST_PRUNED_COUNT > 0 )); then
+    reload_squid
+  fi
   sync_wiki_allowlist "sync-wiki"
 }
 

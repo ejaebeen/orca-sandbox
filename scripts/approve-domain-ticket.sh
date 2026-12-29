@@ -266,6 +266,9 @@ main() {
 
   # 3. Resolve scope: explicit flag, else the scope recorded on the ticket, else temp (least-privilege)
   local ttl_days="${EGRESS_TEMP_TTL_DAYS:-7}"
+  if [[ "$ttl_days" =~ ^[0-9]+$ ]]; then
+    ttl_days="$((10#$ttl_days))"
+  fi
   local day_word="days"
   if [[ "$ttl_days" == "1" ]]; then
     day_word="day"

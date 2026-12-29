@@ -796,6 +796,46 @@ else
   fail "egress-reload: explicit reload without --if-changed always reconfigures squid (rc=$rc, log='$(cat "$SQUID_LOG")')"
 fi
 
+# Regression: --if-changed restores BACKUP_ACL on transient reconfigure failure so the next sweep retries
+FLAKY_SQUID="$TMP_RELOAD/flaky-squid"
+FLAKY_STATE="$TMP_RELOAD/flaky-state"
+cat > "$FLAKY_SQUID" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${SQUID_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "$SQUID_LOG"
+fi
+if [[ "${1:-}" == "-k" && "${2:-}" == "reconfigure" && ! -f "${FLAKY_STATE:-}" ]]; then
+  : > "$FLAKY_STATE"
+  exit 1
+fi
+exit 0
+EOF
+chmod 755 "$FLAKY_SQUID"
+: > "$SQUID_LOG"
+rm -f "$FLAKY_STATE"
+printf '%s\n' "old-active.example.com" > "$RELOAD_ACL"
+printf '%s\n' "new-active.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
+printf '%s\n' "new-active.example.com $EXP_D7" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+FLAKY_STATE="$FLAKY_STATE" SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" \
+  EGRESS_DYNAMIC_ACL="$RELOAD_ACL" EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FLAKY_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc1=$?
+acl_after_fail="$(cat "$RELOAD_ACL")"
+: > "$SQUID_LOG"
+FLAKY_STATE="$FLAKY_STATE" SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" \
+  EGRESS_DYNAMIC_ACL="$RELOAD_ACL" EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FLAKY_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc2=$?
+if [[ "$rc1" -ne 0 ]] \
+   && [[ "$acl_after_fail" == "old-active.example.com" ]] \
+   && [[ "$rc2" -eq 0 ]] \
+   && grep -Fxq "new-active.example.com" "$RELOAD_ACL" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: restores BACKUP_ACL on reconfigure failure so next --if-changed retries"
+else
+  fail "egress-reload: restores BACKUP_ACL on reconfigure failure (rc1=$rc1, acl_after_fail='$acl_after_fail', rc2=$rc2, log='$(cat "$SQUID_LOG")')"
+fi
+
 # Empty (0-byte) expiry sidecar keeps legacy temp entries allowed
 rm -f "$TMP_RELOAD/cfg/allowed-domains.txt"
 printf '%s\n' "legacy-only.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
