@@ -27,6 +27,7 @@ services:
       - "${BIND_HOST:-127.0.0.1}:${TASKCHAMPION_PORT:-8080}:8080"
     environment:
       PERSONAL_ORCA_SERVE_PORT: ${PERSONAL_ORCA_SERVE_PORT:-6770}
+      EGRESS_TEMP_SWEEP_SECONDS: ${EGRESS_TEMP_SWEEP_SECONDS:-3600}
     volumes:
       # Mount host ./config read-only so egress-proxy (and orca-personal) can never edit allowlists,
       # while atomic host updates to allowed-domains.txt / temp-domains.txt propagate immediately.

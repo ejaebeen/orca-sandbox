@@ -11,7 +11,10 @@ TMP_WIKI=""
 TMP_HOME=""
 TMP_NONGIT=""
 TMP_ROWIKI=""
-trap '[[ -n "$TMP_ROWIKI" ]] && chmod -R u+w "$TMP_ROWIKI" 2>/dev/null || true; rm -rf "$TMP_CFG" ${TMP_WIKI:+"$TMP_WIKI"} ${TMP_HOME:+"$TMP_HOME"} ${TMP_NONGIT:+"$TMP_NONGIT"} ${TMP_ROWIKI:+"$TMP_ROWIKI"}' EXIT
+TMP_EXP=""
+TMP_EXP_WIKI=""
+TMP_RELOAD=""
+trap '[[ -n "$TMP_ROWIKI" ]] && chmod -R u+w "$TMP_ROWIKI" 2>/dev/null || true; rm -rf "$TMP_CFG" ${TMP_WIKI:+"$TMP_WIKI"} ${TMP_HOME:+"$TMP_HOME"} ${TMP_NONGIT:+"$TMP_NONGIT"} ${TMP_ROWIKI:+"$TMP_ROWIKI"} ${TMP_EXP:+"$TMP_EXP"} ${TMP_EXP_WIKI:+"$TMP_EXP_WIKI"} ${TMP_RELOAD:+"$TMP_RELOAD"}' EXIT
 cp "$REPO_ROOT/config/base-domains.txt" "$TMP_CFG/"
 
 export EGRESS_CONFIG_DIR="$TMP_CFG"
@@ -528,6 +531,339 @@ EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=0 \
   || ok "log rotate: rejects EGRESS_ACCESS_LOG_MAX_BYTES=0"
 
 rm -rf "$TMP_BLOCKED"
+
+# --- 14. Temporary domain expiry tests (ORCASBX-13) ---
+future_date() {
+  local days=$((10#$1))
+  if date -u -v+"${days}d" +%Y-%m-%d 2>/dev/null; then
+    return 0
+  elif date -u -d "+${days} days" +%Y-%m-%d 2>/dev/null; then
+    return 0
+  else
+    date -u -d "@$(( $(date -u +%s) + days * 86400 ))" +%Y-%m-%d
+  fi
+}
+
+RELOAD_SCRIPT="$REPO_ROOT/scripts/egress-reload.sh"
+TMP_EXP="$(mktemp -d)"
+cp "$REPO_ROOT/config/base-domains.txt" "$TMP_EXP/"
+TODAY_UTC="$(date -u +%Y-%m-%d)"
+EXP_D7="$(future_date 7)"
+EXP_D3="$(future_date 3)"
+EXP_D8="$(future_date 8)"
+EXP_D10="$(future_date 10)"
+exp_has() { grep -Fxq "$2" "$TMP_EXP/$1" 2>/dev/null; }
+exp_run() { EGRESS_CONFIG_DIR="$TMP_EXP" "$SCRIPT" "$@" >/dev/null 2>&1; }
+
+# 14a. Default TTL stamps +7 days; custom TTL stamps +3 days; invalid TTL rejected
+exp_run temp default-ttl.example.com
+exp_has temp-domains.txt default-ttl.example.com \
+  && exp_has temp-domains-expiry.txt "default-ttl.example.com $EXP_D7" \
+  && ok "expiry: temp defaults to +7 days stamp" \
+  || fail "expiry: temp defaults to +7 days stamp"
+
+EGRESS_TEMP_TTL_DAYS=3 exp_run temp custom-ttl.example.com
+exp_has temp-domains-expiry.txt "custom-ttl.example.com $EXP_D3" \
+  && ok "expiry: EGRESS_TEMP_TTL_DAYS=3 stamps +3 days" \
+  || fail "expiry: EGRESS_TEMP_TTL_DAYS=3 stamps +3 days"
+
+EGRESS_TEMP_TTL_DAYS=08 exp_run temp leading-zero-ttl.example.com
+exp_has temp-domains-expiry.txt "leading-zero-ttl.example.com $EXP_D8" \
+  && ok "expiry: EGRESS_TEMP_TTL_DAYS=08 avoids octal error and stamps +8 days" \
+  || fail "expiry: EGRESS_TEMP_TTL_DAYS=08 avoids octal error and stamps +8 days"
+
+EGRESS_TEMP_TTL_DAYS=abc exp_run temp bad-ttl1.example.com \
+  && fail "expiry: rejects non-numeric EGRESS_TEMP_TTL_DAYS" \
+  || ok "expiry: rejects non-numeric EGRESS_TEMP_TTL_DAYS"
+EGRESS_TEMP_TTL_DAYS=-1 exp_run temp bad-ttl2.example.com \
+  && fail "expiry: rejects negative EGRESS_TEMP_TTL_DAYS" \
+  || ok "expiry: rejects negative EGRESS_TEMP_TTL_DAYS"
+! exp_has temp-domains.txt bad-ttl1.example.com && ! exp_has temp-domains.txt bad-ttl2.example.com \
+  && ok "expiry: invalid TTL writes nothing" \
+  || fail "expiry: invalid TTL writes nothing"
+
+# 14b. Re-adding refreshes stamp without duplicating temp entry; legacy unstamped entry gets stamped on re-add
+EGRESS_TEMP_TTL_DAYS=10 exp_run temp default-ttl.example.com
+[[ "$(grep -cFx default-ttl.example.com "$TMP_EXP/temp-domains.txt")" == "1" ]] \
+  && exp_has temp-domains-expiry.txt "default-ttl.example.com $EXP_D10" \
+  && ! exp_has temp-domains-expiry.txt "default-ttl.example.com $EXP_D7" \
+  && ok "expiry: re-adding temp domain refreshes stamp without duplicates" \
+  || fail "expiry: re-adding temp domain refreshes stamp without duplicates"
+
+printf '%s\n' "legacy-keep.example.com" "legacy-stamp.example.com" >> "$TMP_EXP/temp-domains.txt"
+exp_run temp legacy-stamp.example.com
+exp_has temp-domains-expiry.txt "legacy-stamp.example.com $EXP_D7" \
+  && ! grep -q '^legacy-keep\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && ok "expiry: re-adding legacy temp domain stamps it while leaving other legacy entries unstamped" \
+  || fail "expiry: re-adding legacy temp domain stamps it while leaving other legacy entries unstamped"
+
+# 14c. list shows expiry dates for stamped entries and (no expiry) for legacy entries
+list_out="$(EGRESS_CONFIG_DIR="$TMP_EXP" "$SCRIPT" list 2>&1)"
+grep -Fq "default-ttl.example.com  (expires $EXP_D10)" <<<"$list_out" \
+  && grep -Fq "legacy-keep.example.com  (no expiry)" <<<"$list_out" \
+  && ok "expiry: list displays expiry dates and (no expiry) for legacy entries" \
+  || fail "expiry: list displays expiry dates and (no expiry) for legacy entries (out='$list_out')"
+
+# 14d. Host-side pruning on list, temp, add, remove (past date, today, and orphaned stamp)
+printf '%s\n' "expired-past.example.com" "expired-today.example.com" >> "$TMP_EXP/temp-domains.txt"
+printf '%s\n' \
+  "expired-past.example.com 2020-01-01" \
+  "expired-today.example.com $TODAY_UTC" \
+  "orphan.example.com $EXP_D7" >> "$TMP_EXP/temp-domains-expiry.txt"
+list_out="$(EGRESS_CONFIG_DIR="$TMP_EXP" "$SCRIPT" list 2>&1)"
+! exp_has temp-domains.txt expired-past.example.com \
+  && ! exp_has temp-domains.txt expired-today.example.com \
+  && ! grep -q '^expired-past\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && ! grep -q '^expired-today\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && ! grep -q '^orphan\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && exp_has temp-domains.txt default-ttl.example.com \
+  && exp_has temp-domains.txt legacy-keep.example.com \
+  && ok "expiry: list prunes expired (past/today) and orphaned stamps while keeping active + legacy" \
+  || fail "expiry: list prunes expired (past/today) and orphaned stamps while keeping active + legacy"
+
+# Prune via add
+printf '%s\n' "prune-on-add.example.com" >> "$TMP_EXP/temp-domains.txt"
+printf '%s\n' "prune-on-add.example.com 2020-01-01" >> "$TMP_EXP/temp-domains-expiry.txt"
+exp_run add persist-after-prune.example.com
+! exp_has temp-domains.txt prune-on-add.example.com \
+  && ! grep -q '^prune-on-add\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && exp_has allowed-domains.txt persist-after-prune.example.com \
+  && ok "expiry: add prunes expired temp entries" \
+  || fail "expiry: add prunes expired temp entries"
+
+# Prune via temp (including EGRESS_TEMP_TTL_DAYS=0 stamping today then pruned on next temp)
+EGRESS_TEMP_TTL_DAYS=0 exp_run temp zero-ttl.example.com
+exp_has temp-domains.txt zero-ttl.example.com \
+  && exp_has temp-domains-expiry.txt "zero-ttl.example.com $TODAY_UTC" \
+  && ok "expiry: EGRESS_TEMP_TTL_DAYS=0 stamps today" \
+  || fail "expiry: EGRESS_TEMP_TTL_DAYS=0 stamps today"
+exp_run temp trigger-prune.example.com
+! exp_has temp-domains.txt zero-ttl.example.com \
+  && ! grep -q '^zero-ttl\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && exp_has temp-domains.txt trigger-prune.example.com \
+  && ok "expiry: temp prunes previously expired (today-stamped) entries" \
+  || fail "expiry: temp prunes previously expired (today-stamped) entries"
+
+# Prune via remove + remove deletes matching stamp while keeping others
+printf '%s\n' "prune-on-remove.example.com" >> "$TMP_EXP/temp-domains.txt"
+printf '%s\n' "prune-on-remove.example.com 2020-01-01" >> "$TMP_EXP/temp-domains-expiry.txt"
+exp_run remove custom-ttl.example.com
+! exp_has temp-domains.txt custom-ttl.example.com \
+  && ! grep -q '^custom-ttl\.example\.com ' "$TMP_EXP/temp-domains-expiry.txt" \
+  && ! exp_has temp-domains.txt prune-on-remove.example.com \
+  && exp_has temp-domains-expiry.txt "default-ttl.example.com $EXP_D10" \
+  && ok "expiry: remove deletes matching stamp, prunes expired, and keeps other stamps" \
+  || fail "expiry: remove deletes matching stamp, prunes expired, and keeps other stamps"
+
+# clear-temp empties both temp-domains.txt and temp-domains-expiry.txt while keeping persistent
+exp_run clear-temp
+! grep -Ev '^(#|$)' "$TMP_EXP/temp-domains.txt" | grep -q . \
+  && ! grep -Ev '^(#|$)' "$TMP_EXP/temp-domains-expiry.txt" | grep -q . \
+  && exp_has allowed-domains.txt persist-after-prune.example.com \
+  && ok "expiry: clear-temp empties temp list and expiry sidecar while keeping persistent" \
+  || fail "expiry: clear-temp empties temp list and expiry sidecar while keeping persistent"
+
+# 14e. jl-wiki sync displays expiry dates and (no expiry), refreshes on TTL change, and is idempotent on repeat
+TMP_EXP_WIKI="$(mktemp -d)"
+git -C "$TMP_EXP_WIKI" init -q
+git -C "$TMP_EXP_WIKI" config user.name "Test User"
+git -C "$TMP_EXP_WIKI" config user.email "test@local"
+printf '%s\n' "seed" > "$TMP_EXP_WIKI/seed.md"
+git -C "$TMP_EXP_WIKI" add seed.md
+git -C "$TMP_EXP_WIKI" commit -q -m "seed"
+EXP_WIKI_NOTE="$TMP_EXP_WIKI/memories/orca-egress-allowlist.md"
+
+printf '%s\n' "legacy-wiki.example.com" > "$TMP_EXP/temp-domains.txt"
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=7 "$SCRIPT" temp wiki-temp.example.com >/dev/null 2>&1
+grep -Fq "\`wiki-temp.example.com\` (expires $EXP_D7)" "$EXP_WIKI_NOTE" \
+  && grep -Fq '`legacy-wiki.example.com` (no expiry)' "$EXP_WIKI_NOTE" \
+  && grep -Fq '7 days' "$EXP_WIKI_NOTE" \
+  && ok "expiry: wiki sync displays expiry dates and (no expiry) for legacy temp domains" \
+  || fail "expiry: wiki sync displays expiry dates and (no expiry) for legacy temp domains"
+
+before_c="$(wiki_commits "$TMP_EXP_WIKI")"; before_l="$(log_lines "$TMP_EXP_WIKI")"
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=7 "$SCRIPT" temp wiki-temp.example.com >/dev/null 2>&1
+[[ "$(wiki_commits "$TMP_EXP_WIKI")" == "$before_c" && "$(log_lines "$TMP_EXP_WIKI")" == "$before_l" ]] \
+  && ok "expiry: wiki sync is idempotent when refreshing temp domain to same expiry" \
+  || fail "expiry: wiki sync is idempotent when refreshing temp domain to same expiry"
+
+before_c="$(wiki_commits "$TMP_EXP_WIKI")"
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=10 "$SCRIPT" temp wiki-temp.example.com >/dev/null 2>&1
+[[ "$(wiki_commits "$TMP_EXP_WIKI")" -eq "$((before_c + 1))" ]] \
+  && grep -Fq "\`wiki-temp.example.com\` (expires $EXP_D10)" "$EXP_WIKI_NOTE" \
+  && ok "expiry: wiki sync updates expiry date and commits when temp domain is refreshed" \
+  || fail "expiry: wiki sync updates expiry date and commits when temp domain is refreshed"
+
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" EGRESS_TEMP_TTL_DAYS=7 "$SCRIPT" temp wiki-expired.example.com >/dev/null 2>&1
+grep -Fq "\`wiki-expired.example.com\` (expires $EXP_D7)" "$EXP_WIKI_NOTE" \
+  && ok "expiry: wiki-expired domain added and synced to jl-wiki before pruning" \
+  || fail "expiry: wiki-expired domain added and synced to jl-wiki before pruning"
+awk '{ if ($1 == "wiki-expired.example.com") print $1 " 2020-01-01"; else print }' \
+  "$TMP_EXP/temp-domains-expiry.txt" > "$TMP_EXP/temp-domains-expiry.txt.tmp"
+mv "$TMP_EXP/temp-domains-expiry.txt.tmp" "$TMP_EXP/temp-domains-expiry.txt"
+before_c="$(wiki_commits "$TMP_EXP_WIKI")"
+before_l="$(log_lines "$TMP_EXP_WIKI")"
+EGRESS_CONFIG_DIR="$TMP_EXP" JL_WIKI_PATH="$TMP_EXP_WIKI" "$SCRIPT" list >/dev/null 2>&1
+after_c="$(wiki_commits "$TMP_EXP_WIKI")"
+after_l="$(log_lines "$TMP_EXP_WIKI")"
+[[ "$after_c" -eq "$((before_c + 1))" && "$after_l" -eq "$((before_l + 1))" ]] \
+  && ! grep -Fq '`wiki-expired.example.com`' "$EXP_WIKI_NOTE" \
+  && grep -Fq "\`wiki-temp.example.com\` (expires $EXP_D10)" "$EXP_WIKI_NOTE" \
+  && grep -Fq 'pruned expired temporary domains' "$TMP_EXP_WIKI/log.md" \
+  && ok "expiry: list pruning updates jl-wiki allowlist note" \
+  || fail "expiry: list pruning updates jl-wiki allowlist note (commits $before_c->$after_c, log $before_l->$after_l)"
+
+# 14f. Container-side scripts/egress-reload.sh expiry filtering and --if-changed
+TMP_RELOAD="$(mktemp -d)"
+SQUID_LOG="$TMP_RELOAD/squid.log"
+FAKE_SQUID="$TMP_RELOAD/fake-squid"
+cat > "$FAKE_SQUID" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${SQUID_LOG:-/dev/null}"
+exit 0
+EOF
+chmod 755 "$FAKE_SQUID"
+mkdir -p "$TMP_RELOAD/cfg" "$TMP_RELOAD/run"
+RELOAD_ACL="$TMP_RELOAD/run/dynamic-domains.acl"
+
+printf '%s\n' "persist.example.com" > "$TMP_RELOAD/cfg/allowed-domains.txt"
+printf '%s\n' \
+  "active.example.com" \
+  "expired-past.example.com" \
+  "expired-today.example.com" \
+  "legacy-unstamped.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
+printf '%s\n' \
+  "active.example.com $EXP_D7" \
+  "expired-past.example.com 2020-01-01" \
+  "expired-today.example.com $TODAY_UTC" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --init >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+   && grep -Fxq "persist.example.com" "$RELOAD_ACL" \
+   && grep -Fxq "active.example.com" "$RELOAD_ACL" \
+   && grep -Fxq "legacy-unstamped.example.com" "$RELOAD_ACL" \
+   && ! grep -Fxq "expired-past.example.com" "$RELOAD_ACL" \
+   && ! grep -Fxq "expired-today.example.com" "$RELOAD_ACL"; then
+  ok "egress-reload: keeps persistent, active temp, and legacy unstamped; drops expired (past/today)"
+else
+  fail "egress-reload: keeps persistent, active temp, and legacy unstamped; drops expired (rc=$rc)"
+fi
+
+# --if-changed skips parse/reconfigure when compiled ACL is unchanged
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 && ! -s "$SQUID_LOG" ]]; then
+  ok "egress-reload: --if-changed skips squid parse/reconfigure when ACL unchanged"
+else
+  fail "egress-reload: --if-changed skips squid parse/reconfigure when ACL unchanged (rc=$rc, log='$(cat "$SQUID_LOG")')"
+fi
+
+# --if-changed reconfigures Squid when an entry expires and ACL changes
+awk '{ if ($1 == "active.example.com") print $1 " 2020-01-01"; else print }' \
+  "$TMP_RELOAD/cfg/temp-domains-expiry.txt" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt.tmp"
+mv "$TMP_RELOAD/cfg/temp-domains-expiry.txt.tmp" "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+   && ! grep -Fxq "active.example.com" "$RELOAD_ACL" \
+   && grep -Fq -- "-k parse" "$SQUID_LOG" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: --if-changed updates ACL and reconfigures squid when changed"
+else
+  fail "egress-reload: --if-changed updates ACL and reconfigures squid when changed (rc=$rc, log='$(cat "$SQUID_LOG")')"
+fi
+
+# Explicit reload without --if-changed always runs parse/reconfigure even when unchanged
+: > "$SQUID_LOG"
+SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" >/dev/null 2>&1
+rc=$?
+if [[ "$rc" -eq 0 ]] \
+   && grep -Fq -- "-k parse" "$SQUID_LOG" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: explicit reload without --if-changed always reconfigures squid"
+else
+  fail "egress-reload: explicit reload without --if-changed always reconfigures squid (rc=$rc, log='$(cat "$SQUID_LOG")')"
+fi
+
+# Regression: --if-changed restores BACKUP_ACL on transient reconfigure failure so the next sweep retries
+FLAKY_SQUID="$TMP_RELOAD/flaky-squid"
+FLAKY_STATE="$TMP_RELOAD/flaky-state"
+cat > "$FLAKY_SQUID" <<'EOF'
+#!/usr/bin/env bash
+if [[ -n "${SQUID_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "$SQUID_LOG"
+fi
+if [[ "${1:-}" == "-k" && "${2:-}" == "reconfigure" && ! -f "${FLAKY_STATE:-}" ]]; then
+  : > "$FLAKY_STATE"
+  exit 1
+fi
+exit 0
+EOF
+chmod 755 "$FLAKY_SQUID"
+: > "$SQUID_LOG"
+rm -f "$FLAKY_STATE"
+printf '%s\n' "old-active.example.com" > "$RELOAD_ACL"
+printf '%s\n' "new-active.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
+printf '%s\n' "new-active.example.com $EXP_D7" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+FLAKY_STATE="$FLAKY_STATE" SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" \
+  EGRESS_DYNAMIC_ACL="$RELOAD_ACL" EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FLAKY_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc1=$?
+acl_after_fail="$(cat "$RELOAD_ACL")"
+: > "$SQUID_LOG"
+FLAKY_STATE="$FLAKY_STATE" SQUID_LOG="$SQUID_LOG" EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" \
+  EGRESS_DYNAMIC_ACL="$RELOAD_ACL" EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FLAKY_SQUID" \
+  "$RELOAD_SCRIPT" --if-changed >/dev/null 2>&1
+rc2=$?
+if [[ "$rc1" -ne 0 ]] \
+   && [[ "$acl_after_fail" == "old-active.example.com" ]] \
+   && [[ "$rc2" -eq 0 ]] \
+   && grep -Fxq "new-active.example.com" "$RELOAD_ACL" \
+   && grep -Fq -- "-k reconfigure" "$SQUID_LOG"; then
+  ok "egress-reload: restores BACKUP_ACL on reconfigure failure so next --if-changed retries"
+else
+  fail "egress-reload: restores BACKUP_ACL on reconfigure failure (rc1=$rc1, acl_after_fail='$acl_after_fail', rc2=$rc2, log='$(cat "$SQUID_LOG")')"
+fi
+
+# Empty (0-byte) expiry sidecar keeps legacy temp entries allowed
+rm -f "$TMP_RELOAD/cfg/allowed-domains.txt"
+printf '%s\n' "legacy-only.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
+: > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --init >/dev/null 2>&1
+grep -Fxq "legacy-only.example.com" "$RELOAD_ACL" \
+  && ok "egress-reload: 0-byte expiry sidecar keeps legacy temp entries allowed" \
+  || fail "egress-reload: 0-byte expiry sidecar keeps legacy temp entries allowed"
+
+# When all temp entries are expired and no persistent entries exist, ACL falls back to .invalid
+printf '%s\n' "only-expired.example.com" > "$TMP_RELOAD/cfg/temp-domains.txt"
+printf '%s\n' "only-expired.example.com 2020-01-01" > "$TMP_RELOAD/cfg/temp-domains-expiry.txt"
+EGRESS_CONFIG_DIR="$TMP_RELOAD/cfg" EGRESS_DYNAMIC_ACL="$RELOAD_ACL" \
+  EGRESS_SQUID_CONF=/dev/null EGRESS_SQUID_BIN="$FAKE_SQUID" \
+  "$RELOAD_SCRIPT" --init >/dev/null 2>&1
+grep -Fxq ".invalid" "$RELOAD_ACL" \
+  && ! grep -Fxq "only-expired.example.com" "$RELOAD_ACL" \
+  && ok "egress-reload: falls back to .invalid when all temp entries are expired" \
+  || fail "egress-reload: falls back to .invalid when all temp entries are expired"
+
+# No stray temp files in expiry test dir
+if compgen -G "$TMP_EXP/.allowlist.tmp.*" >/dev/null; then
+  fail "expiry: no leftover temp files"
+else
+  ok "expiry: no leftover temp files"
+fi
 
 echo ""
 echo "passed=$PASS failed=$FAIL"

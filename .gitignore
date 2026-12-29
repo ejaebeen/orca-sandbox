@@ -4,6 +4,7 @@
 *.log
 config/allowed-domains.txt
 config/temp-domains.txt
+config/temp-domains-expiry.txt
 config/.allowlist.tmp.*
 profiles/*
 !profiles/example/

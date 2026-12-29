@@ -15,7 +15,7 @@ Usage:
                   Same syntax rules as scripts/allow-domain.sh: no schemes, paths,
                   ports, IP literals, localhost, or single-label hosts.
   --reason        Why the domain is needed (required; recorded on the ticket).
-  --temp          Request session-only (temporary) access; default.
+  --temp          Request temporary access (expires after 7 days); default.
   --permanent     Request persistent access. Mutually exclusive with --temp.
   --bot           Name of the requesting bot (default: <user>@<hostname>).
 
@@ -240,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--reason", required=True, help="why the domain is needed")
     scope = parser.add_mutually_exclusive_group()
     scope.add_argument("--temp", action="store_true",
-                       help="request session-only access (default)")
+                       help="request temporary access (expires after 7 days; default)")
     scope.add_argument("--permanent", action="store_true",
                        help="request persistent access")
     parser.add_argument("--bot", default=None,
@@ -314,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Default (neither flag) is the conservative temporary scope
     scope_cmd = "add" if args.permanent else "temp"
-    scope_label = "temporary (session-only)" if scope_cmd == "temp" else "persistent"
+    scope_label = "temporary (expires after 7 days)" if scope_cmd == "temp" else "persistent"
     title = TITLE_PREFIX + domain
     description = (
         "Egress domain approval request filed automatically by a bot inside "
