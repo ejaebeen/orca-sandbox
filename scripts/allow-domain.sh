@@ -2,11 +2,11 @@
 # Manage host-enforced Squid egress allowlists for orca-personal with live reload.
 # Usage:
 #   ./scripts/allow-domain.sh add <domain>      Add persistent domain (config/allowed-domains.txt)
-#   ./scripts/allow-domain.sh temp <domain>     Add session-only domain (config/temp-domains.txt)
+#   ./scripts/allow-domain.sh temp <domain>     Add temporary domain with 7-day expiry (config/temp-domains.txt)
 #   ./scripts/allow-domain.sh remove <domain>   Remove domain from allowed/temp lists
 #   ./scripts/allow-domain.sh list              Show active domains by tier
 #   ./scripts/allow-domain.sh blocked [limit]   Show recent HTTP 403 blocked requests from Squid
-#   ./scripts/allow-domain.sh clear-temp        Clear all session-only domains
+#   ./scripts/allow-domain.sh clear-temp        Clear all temporary domains and expiry stamps
 #   ./scripts/allow-domain.sh sync-wiki         Sync config/*.txt allowlists to jl-wiki
 #   ./scripts/allow-domain.sh reload            Revalidate and live-reload Squid
 set -euo pipefail
@@ -20,10 +20,18 @@ fi
 CONFIG_DIR="${EGRESS_CONFIG_DIR:-$REPO_ROOT/config}"
 CONTAINER="${EGRESS_PROXY_CONTAINER:-orca-egress-proxy}"
 WIKI_SYNC="${EGRESS_WIKI_SYNC:-1}"
+TEMP_TTL_DAYS="${EGRESS_TEMP_TTL_DAYS:-7}"
 
 BASE_FILE="$CONFIG_DIR/base-domains.txt"
 ALLOWED_FILE="$CONFIG_DIR/allowed-domains.txt"
 TEMP_FILE="$CONFIG_DIR/temp-domains.txt"
+TEMP_EXPIRY_FILE="$CONFIG_DIR/temp-domains-expiry.txt"
+
+ALLOWED_HEADER="# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)"
+TEMP_HEADER="# Temporary egress domains for orca-personal (auto-expire; gitignored; managed via scripts/allow-domain.sh)"
+TEMP_EXPIRY_HEADER="# Expiry dates (YYYY-MM-DD) for temporary egress domains (gitignored; managed via scripts/allow-domain.sh)"
+
+LAST_PRUNED_COUNT=0
 
 usage() {
   cat <<'EOF'
@@ -31,11 +39,11 @@ Usage: ./scripts/allow-domain.sh <command> [args]
 
 Commands:
   add <domain>      Add a domain to persistent allowlist (config/allowed-domains.txt) and reload Squid
-  temp <domain>     Add a domain to session-only allowlist (config/temp-domains.txt) and reload Squid
+  temp <domain>     Add/refresh a temporary domain (config/temp-domains.txt + expiry stamp) and reload Squid
   remove <domain>   Remove a domain from allowed-domains.txt and/or temp-domains.txt and reload Squid
-  list              List domains across base, persistent, and temporary allowlists
+  list              List domains across base, persistent, and temporary allowlists (pruning expired temp entries)
   blocked [limit]   Show blocked requests (TCP_DENIED/403) from Squid access log (default limit: 30)
-  clear-temp        Remove all entries from config/temp-domains.txt and reload Squid
+  clear-temp        Remove all entries from config/temp-domains.txt and config/temp-domains-expiry.txt and reload Squid
   sync-wiki         Sync current config/*.txt allowlists to $JL_WIKI_PATH/memories/orca-egress-allowlist.md
   reload            Trigger live Squid reload (squid -k reconfigure) without restarting orca-personal
 
@@ -46,6 +54,7 @@ Domain syntax:
 Environment overrides:
   EGRESS_PROXY_CONTAINER   Docker container name (default: orca-egress-proxy)
   EGRESS_CONFIG_DIR        Host config directory (default: <repo>/config)
+  EGRESS_TEMP_TTL_DAYS     TTL in days for temp domains (default: 7; 0 stamps today so next prune/reload expires it)
   JL_WIKI_PATH             Local-only jl-wiki Git repo path (default: $HOME/jl-wiki; skipped when EGRESS_CONFIG_DIR is overridden without JL_WIKI_PATH)
   EGRESS_WIKI_SYNC         Set to 0 to disable automatic jl-wiki syncing (default: 1)
   EGRESS_BLOCKED_PER_HOST_LIMIT  Max lines per host in 'blocked' recent view (default: 3)
@@ -101,6 +110,161 @@ file_contains_domain() {
   local file="$1"
   local domain="$2"
   read_entries "$file" | grep -Fxq "$domain"
+}
+
+validate_ttl_days() {
+  if [[ ! "$TEMP_TTL_DAYS" =~ ^[0-9]+$ ]]; then
+    echo "Error: EGRESS_TEMP_TTL_DAYS must be a non-negative integer (got '$TEMP_TTL_DAYS')." >&2
+    exit 1
+  fi
+}
+
+today_date() {
+  date +%Y-%m-%d
+}
+
+compute_expiry_date() {
+  local days="$1"
+  local result=""
+  if result="$(date -v+"${days}d" +%Y-%m-%d 2>/dev/null)"; then
+    printf '%s\n' "$result"
+  elif result="$(date -d "+${days} days" +%Y-%m-%d 2>/dev/null)"; then
+    printf '%s\n' "$result"
+  else
+    local target_epoch
+    target_epoch=$(( $(date +%s) + days * 86400 ))
+    date -d "@${target_epoch}" +%Y-%m-%d
+  fi
+}
+
+read_expiry_entries() {
+  if [[ -f "$TEMP_EXPIRY_FILE" ]]; then
+    awk '
+      /^[[:space:]]*(#|$)/ { next }
+      NF >= 2 {
+        d = tolower($1)
+        dt = $2
+        if (dt ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) {
+          stamps[d] = dt
+        }
+      }
+      END {
+        for (d in stamps) print d " " stamps[d]
+      }
+    ' "$TEMP_EXPIRY_FILE" | LC_ALL=C sort
+  fi
+}
+
+get_temp_expiry() {
+  local domain="$1"
+  read_expiry_entries | awk -v d="$domain" '$1 == d { print $2; exit }'
+}
+
+set_temp_expiry() {
+  local domain="$1"
+  local expiry="$2"
+  local existing updated
+  existing="$(read_expiry_entries | awk -v d="$domain" '$1 != d')"
+  if [[ -n "$existing" ]]; then
+    updated="$(printf '%s\n%s %s\n' "$existing" "$domain" "$expiry" | LC_ALL=C sort)"
+  else
+    updated="$domain $expiry"
+  fi
+  write_file_atomic "$TEMP_EXPIRY_FILE" "$TEMP_EXPIRY_HEADER" "$updated"
+}
+
+remove_temp_expiry() {
+  local domain="$1"
+  if [[ ! -f "$TEMP_EXPIRY_FILE" ]]; then
+    return 0
+  fi
+  local current remaining
+  current="$(read_entries "$TEMP_EXPIRY_FILE")"
+  remaining="$(read_expiry_entries | awk -v d="$domain" '$1 != d')"
+  if [[ "$current" != "$remaining" ]]; then
+    write_file_atomic "$TEMP_EXPIRY_FILE" "$TEMP_EXPIRY_HEADER" "$remaining"
+  fi
+}
+
+clear_temp_expiry() {
+  if [[ -f "$TEMP_EXPIRY_FILE" ]]; then
+    write_file_atomic "$TEMP_EXPIRY_FILE" "$TEMP_EXPIRY_HEADER" ""
+  fi
+}
+
+prune_expired_temp() {
+  LAST_PRUNED_COUNT=0
+  if [[ ! -f "$TEMP_FILE" && ! -f "$TEMP_EXPIRY_FILE" ]]; then
+    return 0
+  fi
+
+  local today
+  today="$(today_date)"
+
+  local temp_entries=""
+  if [[ -f "$TEMP_FILE" ]]; then
+    temp_entries="$(read_entries "$TEMP_FILE")"
+  fi
+
+  local clean_expiry=""
+  if [[ -f "$TEMP_EXPIRY_FILE" ]]; then
+    clean_expiry="$(read_expiry_entries)"
+  fi
+
+  local kept_temp=""
+  local pruned_count=0
+  if [[ -n "$temp_entries" ]]; then
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      local lc_entry exp
+      lc_entry="$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')"
+      exp=""
+      if [[ -n "$clean_expiry" ]]; then
+        exp="$(printf '%s\n' "$clean_expiry" | awk -v d="$lc_entry" '$1 == d { print $2; exit }')"
+      fi
+      if [[ -n "$exp" ]] && [[ "$exp" < "$today" || "$exp" == "$today" ]]; then
+        echo "Note: pruned expired temporary domain '$entry' (expired $exp)." >&2
+        pruned_count=$((pruned_count + 1))
+      else
+        if [[ -n "$kept_temp" ]]; then
+          kept_temp="${kept_temp}"$'\n'"${entry}"
+        else
+          kept_temp="$entry"
+        fi
+      fi
+    done <<< "$temp_entries"
+  fi
+
+  if (( pruned_count > 0 )); then
+    write_file_atomic "$TEMP_FILE" "$TEMP_HEADER" "$kept_temp"
+    LAST_PRUNED_COUNT="$pruned_count"
+  fi
+
+  if [[ -f "$TEMP_EXPIRY_FILE" ]]; then
+    local current_raw valid_stamps
+    current_raw="$(read_entries "$TEMP_EXPIRY_FILE")"
+    valid_stamps=""
+    if [[ -n "$clean_expiry" && -n "$kept_temp" ]]; then
+      local kept_lc
+      kept_lc="$(printf '%s\n' "$kept_temp" | tr '[:upper:]' '[:lower:]')"
+      while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        local d dt
+        d="${line%% *}"
+        dt="${line#* }"
+        if [[ "$dt" > "$today" ]] && printf '%s\n' "$kept_lc" | grep -Fxq "$d"; then
+          if [[ -n "$valid_stamps" ]]; then
+            valid_stamps="${valid_stamps}"$'\n'"${d} ${dt}"
+          else
+            valid_stamps="${d} ${dt}"
+          fi
+        fi
+      done <<< "$clean_expiry"
+    fi
+    if [[ "$current_raw" != "$valid_stamps" ]]; then
+      write_file_atomic "$TEMP_EXPIRY_FILE" "$TEMP_EXPIRY_HEADER" "$valid_stamps"
+    fi
+  fi
 }
 
 reload_squid() {
@@ -174,6 +338,30 @@ format_domain_bullets() {
   done <<< "$entries"
 }
 
+format_temp_domain_bullets() {
+  local entries="$1"
+  if [[ -z "$entries" ]]; then
+    printf '%s\n' "_(none)_"
+    return 0
+  fi
+  local expiry_map
+  expiry_map="$(read_expiry_entries)"
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    local lc_entry exp
+    lc_entry="$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')"
+    exp=""
+    if [[ -n "$expiry_map" ]]; then
+      exp="$(printf '%s\n' "$expiry_map" | awk -v d="$lc_entry" '$1 == d { print $2; exit }')"
+    fi
+    if [[ -n "$exp" ]]; then
+      printf -- '- `%s` (expires %s)\n' "$entry" "$exp"
+    else
+      printf -- '- `%s` (no expiry)\n' "$entry"
+    fi
+  done <<< "$entries"
+}
+
 render_wiki_allowlist() {
   local today="$1"
   local persistent_entries temp_entries base_entries
@@ -201,10 +389,10 @@ Source: \`config/allowed-domains.txt\`
 
 $(format_domain_bullets "$persistent_entries")
 
-## Temporary / Session-Only Domains
-Source: \`config/temp-domains.txt\`
+## Temporary Domains (Auto-Expire After 7 Days)
+Source: \`config/temp-domains.txt\` (expiry stamps in \`config/temp-domains-expiry.txt\`)
 
-$(format_domain_bullets "$temp_entries")
+$(format_temp_domain_bullets "$temp_entries")
 
 ## Baseline Domains (Always Allowed)
 Source: \`config/base-domains.txt\`
@@ -213,7 +401,7 @@ $(format_domain_bullets "$base_entries")
 
 ## Notes for Agents
 - Check this list before filing a new \`request-domain\` ticket so you can reuse already-approved sources.
-- Temporary domains remain active until cleared via \`./scripts/allow-domain.sh remove <domain>\` or \`./scripts/allow-domain.sh clear-temp\`.
+- Temporary domains expire automatically after 7 days (TTL overridable via \`EGRESS_TEMP_TTL_DAYS\`, default \`7\`), or earlier via \`./scripts/allow-domain.sh remove <domain>\` or \`./scripts/allow-domain.sh clear-temp\`.
 EOF
 }
 
@@ -326,6 +514,7 @@ EOF
       temp)       log_bullet="Updated \`memories/orca-egress-allowlist.md\` (added temporary domain \`$domain\`)." ;;
       remove)     log_bullet="Updated \`memories/orca-egress-allowlist.md\` (removed domain \`$domain\`)." ;;
       clear-temp) log_bullet="Updated \`memories/orca-egress-allowlist.md\` (cleared temporary domains)." ;;
+      prune)      log_bullet="Updated \`memories/orca-egress-allowlist.md\` (pruned expired temporary domains)." ;;
       sync-wiki)  log_bullet="Synced \`memories/orca-egress-allowlist.md\` from host egress allowlist config." ;;
       *)          log_bullet="Updated \`memories/orca-egress-allowlist.md\`." ;;
     esac
@@ -375,6 +564,7 @@ EOF
     temp)       commit_msg="egress: sync allowlist (temp $domain)" ;;
     remove)     commit_msg="egress: sync allowlist (remove $domain)" ;;
     clear-temp) commit_msg="egress: sync allowlist (clear-temp)" ;;
+    prune)      commit_msg="egress: sync allowlist (prune expired temp domains)" ;;
     sync-wiki)  commit_msg="egress: sync allowlist (sync-wiki)" ;;
     *)          commit_msg="egress: sync allowlist" ;;
   esac
@@ -416,38 +606,6 @@ EOF
   echo "Synced jl-wiki allowlist ($wiki_dir/$allowlist_rel)."
 }
 
-add_domain_to_file() {
-  local domain="$1"
-  local target="$2"
-  local label="$3"
-  local header="$4"
-  local action="$5"
-
-  if file_contains_domain "$BASE_FILE" "$domain"; then
-    echo "'$domain' is already allowed in baseline ($BASE_FILE)."
-    return 0
-  fi
-
-  if file_contains_domain "$target" "$domain"; then
-    echo "'$domain' is already present in $label ($target)."
-    reload_squid
-    return 0
-  fi
-
-  local existing updated
-  existing="$(read_entries "$target")"
-  if [[ -n "$existing" ]]; then
-    updated="$(printf '%s\n%s\n' "$existing" "$domain" | sort -u)"
-  else
-    updated="$domain"
-  fi
-
-  write_file_atomic "$target" "$header" "$updated"
-  echo "Added '$domain' to $label ($target)."
-  reload_squid
-  sync_wiki_allowlist "$action" "$domain"
-}
-
 cmd_add() {
   if [[ $# -ne 1 ]]; then
     echo "Usage: ./scripts/allow-domain.sh add <domain>" >&2
@@ -455,12 +613,38 @@ cmd_add() {
   fi
   local domain
   domain="$(normalize_and_validate_domain "$1")"
-  add_domain_to_file \
-    "$domain" \
-    "$ALLOWED_FILE" \
-    "persistent allowlist" \
-    "# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
-    "add"
+  prune_expired_temp
+
+  if file_contains_domain "$BASE_FILE" "$domain"; then
+    echo "'$domain' is already allowed in baseline ($BASE_FILE)."
+    if (( LAST_PRUNED_COUNT > 0 )); then
+      reload_squid
+      sync_wiki_allowlist "prune"
+    fi
+    return 0
+  fi
+
+  if file_contains_domain "$ALLOWED_FILE" "$domain"; then
+    echo "'$domain' is already present in persistent allowlist ($ALLOWED_FILE)."
+    reload_squid
+    if (( LAST_PRUNED_COUNT > 0 )); then
+      sync_wiki_allowlist "prune"
+    fi
+    return 0
+  fi
+
+  local existing updated
+  existing="$(read_entries "$ALLOWED_FILE")"
+  if [[ -n "$existing" ]]; then
+    updated="$(printf '%s\n%s\n' "$existing" "$domain" | sort -u)"
+  else
+    updated="$domain"
+  fi
+
+  write_file_atomic "$ALLOWED_FILE" "$ALLOWED_HEADER" "$updated"
+  echo "Added '$domain' to persistent allowlist ($ALLOWED_FILE)."
+  reload_squid
+  sync_wiki_allowlist "add" "$domain"
 }
 
 cmd_temp() {
@@ -470,12 +654,42 @@ cmd_temp() {
   fi
   local domain
   domain="$(normalize_and_validate_domain "$1")"
-  add_domain_to_file \
-    "$domain" \
-    "$TEMP_FILE" \
-    "session-only allowlist" \
-    "# Session-only temporary egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
-    "temp"
+  validate_ttl_days
+  prune_expired_temp
+
+  if file_contains_domain "$BASE_FILE" "$domain"; then
+    echo "'$domain' is already allowed in baseline ($BASE_FILE)."
+    if (( LAST_PRUNED_COUNT > 0 )); then
+      reload_squid
+      sync_wiki_allowlist "prune"
+    fi
+    return 0
+  fi
+
+  local expiry
+  expiry="$(compute_expiry_date "$TEMP_TTL_DAYS")"
+
+  if file_contains_domain "$TEMP_FILE" "$domain"; then
+    set_temp_expiry "$domain" "$expiry"
+    echo "Refreshed '$domain' in temporary allowlist ($TEMP_FILE; expires $expiry)."
+    reload_squid
+    sync_wiki_allowlist "temp" "$domain"
+    return 0
+  fi
+
+  local existing updated
+  existing="$(read_entries "$TEMP_FILE")"
+  if [[ -n "$existing" ]]; then
+    updated="$(printf '%s\n%s\n' "$existing" "$domain" | sort -u)"
+  else
+    updated="$domain"
+  fi
+
+  write_file_atomic "$TEMP_FILE" "$TEMP_HEADER" "$updated"
+  set_temp_expiry "$domain" "$expiry"
+  echo "Added '$domain' to temporary allowlist ($TEMP_FILE; expires $expiry)."
+  reload_squid
+  sync_wiki_allowlist "temp" "$domain"
 }
 
 cmd_remove() {
@@ -490,10 +704,7 @@ cmd_remove() {
   if file_contains_domain "$ALLOWED_FILE" "$domain"; then
     local remaining
     remaining="$(read_entries "$ALLOWED_FILE" | grep -Fxv "$domain" || true)"
-    write_file_atomic \
-      "$ALLOWED_FILE" \
-      "# Persistent host-approved egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
-      "$remaining"
+    write_file_atomic "$ALLOWED_FILE" "$ALLOWED_HEADER" "$remaining"
     echo "Removed '$domain' from persistent allowlist ($ALLOWED_FILE)."
     removed=1
   fi
@@ -501,12 +712,12 @@ cmd_remove() {
   if file_contains_domain "$TEMP_FILE" "$domain"; then
     local remaining
     remaining="$(read_entries "$TEMP_FILE" | grep -Fxv "$domain" || true)"
-    write_file_atomic \
-      "$TEMP_FILE" \
-      "# Session-only temporary egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
-      "$remaining"
-    echo "Removed '$domain' from session-only allowlist ($TEMP_FILE)."
+    write_file_atomic "$TEMP_FILE" "$TEMP_HEADER" "$remaining"
+    remove_temp_expiry "$domain"
+    echo "Removed '$domain' from temporary allowlist ($TEMP_FILE)."
     removed=1
+  else
+    remove_temp_expiry "$domain"
   fi
 
   if [[ "$removed" == "0" ]]; then
@@ -514,10 +725,16 @@ cmd_remove() {
       echo "Error: '$domain' is a baseline domain in $BASE_FILE; edit config/base-domains.txt directly if you intend to change baseline policy." >&2
       exit 1
     fi
+    prune_expired_temp
     echo "Domain '$domain' was not found in persistent or temporary allowlists."
+    if (( LAST_PRUNED_COUNT > 0 )); then
+      reload_squid
+      sync_wiki_allowlist "prune"
+    fi
     return 0
   fi
 
+  prune_expired_temp
   reload_squid
   sync_wiki_allowlist "remove" "$domain"
 }
@@ -527,11 +744,9 @@ cmd_clear_temp() {
     echo "Usage: ./scripts/allow-domain.sh clear-temp" >&2
     exit 1
   fi
-  write_file_atomic \
-    "$TEMP_FILE" \
-    "# Session-only temporary egress domains for orca-personal (gitignored; managed via scripts/allow-domain.sh)" \
-    ""
-  echo "Cleared session-only allowlist ($TEMP_FILE)."
+  write_file_atomic "$TEMP_FILE" "$TEMP_HEADER" ""
+  clear_temp_expiry
+  echo "Cleared temporary allowlist ($TEMP_FILE)."
   reload_squid
   sync_wiki_allowlist "clear-temp"
 }
@@ -541,6 +756,7 @@ cmd_sync_wiki() {
     echo "Usage: ./scripts/allow-domain.sh sync-wiki" >&2
     exit 1
   fi
+  prune_expired_temp
   sync_wiki_allowlist "sync-wiki"
 }
 
@@ -548,6 +764,12 @@ cmd_list() {
   if [[ $# -ne 0 ]]; then
     echo "Usage: ./scripts/allow-domain.sh list" >&2
     exit 1
+  fi
+
+  prune_expired_temp
+  if (( LAST_PRUNED_COUNT > 0 )); then
+    reload_squid
+    sync_wiki_allowlist "prune"
   fi
 
   print_tier() {
@@ -569,7 +791,28 @@ cmd_list() {
   echo ""
   print_tier "Persistent (gitignored)" "$ALLOWED_FILE"
   echo ""
-  print_tier "Temporary / Session-only (gitignored)" "$TEMP_FILE"
+  echo "=== Temporary / 7-day auto-expiring (gitignored) ($TEMP_FILE) ==="
+  local temp_entries expiry_map
+  temp_entries="$(read_entries "$TEMP_FILE")"
+  if [[ -z "$temp_entries" ]]; then
+    echo "  (none)"
+  else
+    expiry_map="$(read_expiry_entries)"
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      local lc_entry exp
+      lc_entry="$(printf '%s' "$entry" | tr '[:upper:]' '[:lower:]')"
+      exp=""
+      if [[ -n "$expiry_map" ]]; then
+        exp="$(printf '%s\n' "$expiry_map" | awk -v d="$lc_entry" '$1 == d { print $2; exit }')"
+      fi
+      if [[ -n "$exp" ]]; then
+        echo "  $entry  (expires $exp)"
+      else
+        echo "  $entry  (no expiry)"
+      fi
+    done <<< "$temp_entries"
+  fi
 }
 
 # Render deduped blocked-domain summary and recent requests from Squid access log lines on stdin.

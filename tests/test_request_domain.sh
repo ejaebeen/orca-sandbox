@@ -140,10 +140,10 @@ last_desc="$(last_issue | jq -r '.description')"
   || fail "ticket title is 'Allow egress domain: <domain>' (got '$last_title')"
 if [[ "$last_desc" == *"test-bot"* && "$last_desc" == *"Fetch test page"* \
       && "$last_desc" == *"./scripts/allow-domain.sh temp www.example.com"* \
-      && "$last_desc" == *"temporary"* ]]; then
-  ok "ticket body records bot, reason, recommended scope, and exact Squid command"
+      && "$last_desc" == *"temporary"* && "$last_desc" == *"7 days"* ]]; then
+  ok "ticket body records bot, reason, recommended scope (7 days), and exact Squid command"
 else
-  fail "ticket body records bot, reason, recommended scope, and exact Squid command"
+  fail "ticket body records bot, reason, recommended scope (7 days), and exact Squid command"
 fi
 [[ "$(last_issue | jq -r '.columnId')" == "13" ]] \
   && ok "ticket is created in the Todo column (stateType unstarted, resolved at runtime)" \
@@ -242,15 +242,19 @@ else
 fi
 has() { grep -Fxq "$2" "$EGRESS_CONFIG_DIR/$1" 2>/dev/null; }
 has temp-domains.txt "www.example.com" \
-  && ok "approve --temp added domain to session-only allowlist" \
-  || fail "approve --temp added domain to session-only allowlist"
+  && ok "approve --temp added domain to temporary allowlist" \
+  || fail "approve --temp added domain to temporary allowlist"
+grep -Eq '^www\.example\.com [0-9]{4}-[0-9]{2}-[0-9]{2}$' "$EGRESS_CONFIG_DIR/temp-domains-expiry.txt" 2>/dev/null \
+  && ok "approve --temp stamped expiry date in temp-domains-expiry.txt" \
+  || fail "approve --temp stamped expiry date in temp-domains-expiry.txt"
 has allowed-domains.txt "www.example.com" \
   && fail "approve --temp did NOT write the persistent list" \
   || ok "approve --temp did NOT write the persistent list"
-if grep -q "POST /issues/2/comments" "$REQ_LOG" && grep -q "Approved" "$REQ_LOG"; then
-  ok "approve posted an approval comment on the ticket"
+comment2="$(grep 'POST /issues/2/comments' "$REQ_LOG" || true)"
+if [[ "$comment2" == *"Approved"* && "$comment2" == *"7 days"* ]]; then
+  ok "approve --temp posted an approval comment stating the 7-day validity window"
 else
-  fail "approve posted an approval comment on the ticket"
+  fail "approve --temp posted an approval comment stating the 7-day validity window (got '$comment2')"
 fi
 moved_col="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/2" | jq -r '.columnId')"
 if [[ "$pre_col2" == "13" && "$moved_col" == "15" ]]; then
@@ -267,6 +271,12 @@ if [[ "$APPROVE_RC" -eq 0 ]] && has allowed-domains.txt "api.example.net"; then
   ok "approve without a flag uses the ticket's recorded scope (permanent -> add)"
 else
   fail "approve without a flag uses the ticket's recorded scope (rc=$APPROVE_RC, out='$OUT')"
+fi
+comment3="$(grep 'POST /issues/3/comments' "$REQ_LOG" || true)"
+if [[ "$comment3" == *"persistent allowlist"* && "$comment3" != *"7 days"* ]]; then
+  ok "approve permanent comment names persistent allowlist without 7-day expiry"
+else
+  fail "approve permanent comment names persistent allowlist without 7-day expiry (got '$comment3')"
 fi
 moved_col3="$(curl -s --max-time 5 -H "x-api-key: test-key" "${ITSAPLAN_API_URL}/projects/ORCASBX/issues/3" | jq -r '.columnId')"
 if [[ "$pre_col3" == "13" && "$moved_col3" == "15" ]]; then

@@ -9,11 +9,11 @@
 #
 #   <TICKET-ID>   itsaplan identifier like ORCASBX-7 (title must be
 #                 "Allow egress domain: <domain>")
-#   --temp        approve as session-only (allow-domain.sh temp)
+#   --temp        approve as temporary (7-day auto-expiry; allow-domain.sh temp)
 #   --permanent   approve as persistent (allow-domain.sh add)
 #   (neither)     use the scope recorded on the ticket's structured
 #                 "- Squid command:" line (must name the title's domain),
-#                 falling back to session-only (temp)
+#                 falling back to temporary (7-day auto-expiry)
 #
 # Environment overrides:
 #   ITSAPLAN_API_URL        itsaplan API base URL (default: http://localhost:3000)
@@ -21,6 +21,7 @@
 #                           (resolved from the environment, else the host .env)
 #   EGRESS_CONFIG_DIR       passed through to allow-domain.sh (default: <repo>/config)
 #   EGRESS_PROXY_CONTAINER  passed through to allow-domain.sh (default: orca-egress-proxy)
+#   EGRESS_TEMP_TTL_DAYS    passed through to allow-domain.sh (default: 7)
 #   JL_WIKI_PATH            passed through to allow-domain.sh (default: $HOME/jl-wiki)
 #   EGRESS_WIKI_SYNC        passed through to allow-domain.sh (0 disables wiki sync)
 #
@@ -42,10 +43,10 @@ requested domain, runs scripts/allow-domain.sh add|temp <domain>, comments the
 approval on the ticket, and moves the ticket to the project's Done column.
 
 <TICKET-ID>   itsaplan identifier like ORCASBX-7
---temp        approve as session-only (allow-domain.sh temp)
+--temp        approve as temporary (7-day auto-expiry; allow-domain.sh temp)
 --permanent   approve as persistent (allow-domain.sh add)
 (neither)     use the scope recorded on the ticket's "- Squid command:" line,
-              else session-only (temp)
+              else temporary (7-day auto-expiry)
 
 Environment:
   ITSAPLAN_API_URL        default: http://localhost:3000
@@ -53,6 +54,7 @@ Environment:
   APPROVE_ENV_FILE        optional override of the .env location (test hook)
   EGRESS_CONFIG_DIR       passed through to allow-domain.sh
   EGRESS_PROXY_CONTAINER  passed through to allow-domain.sh
+  EGRESS_TEMP_TTL_DAYS    passed through to allow-domain.sh (default: 7)
   JL_WIKI_PATH            passed through to allow-domain.sh
   EGRESS_WIKI_SYNC        passed through to allow-domain.sh (0 disables wiki sync)
 EOF
@@ -263,9 +265,16 @@ main() {
   fi
 
   # 3. Resolve scope: explicit flag, else the scope recorded on the ticket, else temp (least-privilege)
+  local ttl_days="${EGRESS_TEMP_TTL_DAYS:-7}"
+  local day_word="days"
+  if [[ "$ttl_days" == "1" ]]; then
+    day_word="day"
+  fi
+  local temp_scope_label="temporary allowlist (valid for ${ttl_days} ${day_word})"
+
   local scope scope_label
   if [[ "$scope_flag" == "temp" ]]; then
-    scope="temp"; scope_label="session-only allowlist"
+    scope="temp"; scope_label="$temp_scope_label"
   elif [[ "$scope_flag" == "permanent" ]]; then
     scope="add"; scope_label="persistent allowlist"
   else
@@ -289,7 +298,7 @@ main() {
     if [[ "$scope" != "add" && "$scope" != "temp" ]]; then
       scope="temp"
     fi
-    if [[ "$scope" == "add" ]]; then scope_label="persistent allowlist"; else scope_label="session-only allowlist"; fi
+    if [[ "$scope" == "add" ]]; then scope_label="persistent allowlist"; else scope_label="$temp_scope_label"; fi
   fi
 
   # 4. Add the domain via allow-domain.sh (fails fast on baseline conflict etc.)
@@ -316,7 +325,7 @@ main() {
   patch_json="$(jq -cn --argjson col "$done_column_id" '{columnId: $col}')"
   api_ok "200" "moving ${ticket_id} to Done" PATCH "/issues/${issue_id}" "$patch_json" >/dev/null
 
-  echo "${ticket_id}: added ${domain} (${scope_label}); ticket moved to Done."
+  echo "${ticket_id}: added ${domain} — ${scope_label}; ticket moved to Done."
 }
 
 main "$@"
