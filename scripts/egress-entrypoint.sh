@@ -49,6 +49,10 @@ echo "[egress-proxy] Forwarders active (noVNC:${NOVNC_INTERNAL_PORT}, orca:${ORC
 squid -N -f /etc/squid/squid.conf &
 PIDS+=("$!")
 
+# Periodically rotate Squid access.log within the configured rolling size cap (no in-image cron)
+/usr/local/bin/egress-log-rotate.sh --daemon &
+PIDS+=("$!")
+
 # Exit as soon as any child dies (Squid, nginx, or a socat forwarder) so the sidecar is restarted
 set +e
 wait -n "${PIDS[@]}"

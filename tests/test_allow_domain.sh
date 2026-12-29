@@ -314,6 +314,221 @@ else
   ok "wiki sync: no leftover temp files"
 fi
 
+# --- blocked view dedupe, summary metrics, and seam tests (ORCASBX-20) ---
+TMP_BLOCKED="$(mktemp -d)"
+
+# 1. Dominant-host deduping in Recent Blocked Requests
+DEDUPE_LOG="$TMP_BLOCKED/dedupe.log"
+{
+  printf '%s\n' "1700000001.000      1 172.20.0.2 TCP_TUNNEL/200 1234 CONNECT allowed-host.example.com:443 - HIER_DIRECT/93.184.216.34 -"
+  printf '%s\n' "1700000010.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT alpha.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000011.000      0 172.20.0.2 TCP_DENIED/403 300 GET http://alpha.example.com/path - HIER_NONE/- text/html"
+  printf '%s\n' "1700000012.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT beta.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000013.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT gamma.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000014.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT gamma.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000015.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT gamma.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000016.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT gamma.example.com:443 - HIER_NONE/- text/html"
+  printf '%s\n' "1700000020.000      1 172.20.0.2 TCP_TUNNEL/200 1234 GET https://allowed-two.example.com/ok - HIER_DIRECT/93.184.216.34 -"
+  for i in $(seq 1 100); do
+    ts=$((1700000100 + i))
+    if (( i % 3 == 0 )); then
+      printf '%d.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT PLAY.GOOGLEAPIS.COM:443 - HIER_NONE/- text/html\n' "$ts"
+    elif (( i % 3 == 1 )); then
+      printf '%d.000      0 172.20.0.2 TCP_DENIED/403 300 POST https://play.googleapis.com/log?id=%d - HIER_NONE/- text/html\n' "$ts" "$i"
+    else
+      printf '%d.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT play.googleapis.com:443 - HIER_NONE/- text/html\n' "$ts"
+    fi
+  done
+} > "$DEDUPE_LOG"
+
+blocked_out="$(EGRESS_BLOCKED_LOG_FILE="$DEDUPE_LOG" "$SCRIPT" blocked 30 2>&1)"
+rc=$?
+recent_section="$(awk '/^=== Recent Blocked Requests/{flag=1; next} flag' <<<"$blocked_out")"
+summary_section="$(awk '/^=== Blocked Domains Summary/{flag=1; next} /^=== Recent Blocked Requests/{flag=0} flag' <<<"$blocked_out")"
+play_recent_cnt="$(printf '%s\n' "$recent_section" | grep -ci 'play\.googleapis\.com' || true)"
+gamma_recent_cnt="$(printf '%s\n' "$recent_section" | grep -ci 'gamma\.example\.com' || true)"
+
+[[ "$rc" -eq 0 && "$play_recent_cnt" -eq 3 ]] \
+  && ok "blocked dedupe: dominant host capped to 3 lines in recent view" \
+  || fail "blocked dedupe: dominant host capped to 3 lines in recent view (rc=$rc, count=$play_recent_cnt)"
+grep -qi 'alpha\.example\.com' <<<"$recent_section" \
+  && grep -qi 'beta\.example\.com' <<<"$recent_section" \
+  && grep -qi 'gamma\.example\.com' <<<"$recent_section" \
+  && ok "blocked dedupe: other recently-blocked hosts remain visible" \
+  || fail "blocked dedupe: other recently-blocked hosts remain visible"
+[[ "$gamma_recent_cnt" -eq 3 ]] \
+  && ok "blocked dedupe: non-dominant host gamma capped to 3 lines" \
+  || fail "blocked dedupe: non-dominant host gamma capped to 3 lines (count=$gamma_recent_cnt)"
+! grep -qi 'allowed-host\.example\.com' <<<"$blocked_out" \
+  && ! grep -qi 'allowed-two\.example\.com' <<<"$blocked_out" \
+  && ok "blocked dedupe: TCP_TUNNEL/200 allowed hosts excluded" \
+  || fail "blocked dedupe: TCP_TUNNEL/200 allowed hosts excluded"
+grep -Fq '(capped at 3 lines per host;' <<<"$recent_section" \
+  && ok "blocked dedupe: omitted-lines footer printed" \
+  || fail "blocked dedupe: omitted-lines footer printed"
+grep -qE '^ *100 +.*play\.googleapis\.com$' <<<"$summary_section" \
+  && ok "blocked dedupe: summary normalizes case/port/URL for dominant host" \
+  || fail "blocked dedupe: summary normalizes case/port/URL for dominant host"
+
+# 2. Summary metrics: count, denials/min, and last-seen (ongoing vs one-off)
+METRICS_LOG="$TMP_BLOCKED/metrics.log"
+{
+  printf '%s\n' "1700000000.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT oneoff-old.example.com:443 - HIER_NONE/- text/html"
+  for i in $(seq 0 119); do
+    ts=$((1700000000 + (i * 600) / 119))
+    printf '%d.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT play.googleapis.com:443 - HIER_NONE/- text/html\n' "$ts"
+  done
+  printf '%s\n' "1700000590.000      0 172.20.0.2 TCP_DENIED/403 300 CONNECT oneoff-fresh.example.com:443 - HIER_NONE/- text/html"
+} > "$METRICS_LOG"
+
+metrics_out="$(EGRESS_BLOCKED_LOG_FILE="$METRICS_LOG" "$SCRIPT" blocked 30 2>&1)"
+rc=$?
+[[ "$rc" -eq 0 ]] \
+  && grep -qE '^ *120 +12\.0 +2023-11-14T22:23:20Z \(0s ago\) +play\.googleapis\.com$' <<<"$metrics_out" \
+  && ok "blocked metrics: ongoing host reports count=120, denials/min=12.0, last-seen 0s ago" \
+  || fail "blocked metrics: ongoing host reports count=120, denials/min=12.0, last-seen 0s ago (out='$metrics_out')"
+grep -qE '^ *1 +0\.1 +2023-11-14T22:13:20Z \(10m ago\) +oneoff-old\.example\.com$' <<<"$metrics_out" \
+  && ok "blocked metrics: old one-off reports count=1, denials/min=0.1, last-seen 10m ago" \
+  || fail "blocked metrics: old one-off reports count=1, denials/min=0.1, last-seen 10m ago"
+grep -qE '^ *1 +1\.0 +2023-11-14T22:23:10Z \(10s ago\) +oneoff-fresh\.example\.com$' <<<"$metrics_out" \
+  && ok "blocked metrics: fresh one-off reports count=1, denials/min=1.0, last-seen 10s ago" \
+  || fail "blocked metrics: fresh one-off reports count=1, denials/min=1.0, last-seen 10s ago"
+
+metrics_later_out="$(EGRESS_BLOCKED_LOG_FILE="$METRICS_LOG" EGRESS_BLOCKED_NOW=1700004200 "$SCRIPT" blocked 30 2>&1)"
+grep -qE '^ *120 +1\.7 +2023-11-14T22:23:20Z \(1h ago\) +play\.googleapis\.com$' <<<"$metrics_later_out" \
+  && ok "blocked metrics: EGRESS_BLOCKED_NOW shifts last-seen age (1h ago) and denials/min (1.7)" \
+  || fail "blocked metrics: EGRESS_BLOCKED_NOW shifts last-seen age (1h ago) and denials/min (1.7)"
+
+# 3. Seam modes & validation
+stdin_out="$(EGRESS_BLOCKED_LOG_FILE=- "$SCRIPT" blocked 30 < "$DEDUPE_LOG" 2>&1)"
+stdin_recent="$(awk '/^=== Recent Blocked Requests/{flag=1; next} flag' <<<"$stdin_out")"
+stdin_play_cnt="$(printf '%s\n' "$stdin_recent" | grep -ci 'play\.googleapis\.com' || true)"
+[[ "$stdin_play_cnt" -eq 3 ]] && grep -qi 'alpha\.example\.com' <<<"$stdin_recent" \
+  && ok "blocked seam: stdin mode (EGRESS_BLOCKED_LOG_FILE=-) matches file mode" \
+  || fail "blocked seam: stdin mode (EGRESS_BLOCKED_LOG_FILE=-) matches file mode"
+
+cap1_out="$(EGRESS_BLOCKED_LOG_FILE="$DEDUPE_LOG" EGRESS_BLOCKED_PER_HOST_LIMIT=1 "$SCRIPT" blocked 30 2>&1)"
+cap1_recent="$(awk '/^=== Recent Blocked Requests/{flag=1; next} flag' <<<"$cap1_out")"
+cap1_play_cnt="$(printf '%s\n' "$cap1_recent" | grep -ci 'play\.googleapis\.com' || true)"
+cap1_gamma_cnt="$(printf '%s\n' "$cap1_recent" | grep -ci 'gamma\.example\.com' || true)"
+[[ "$cap1_play_cnt" -eq 1 && "$cap1_gamma_cnt" -eq 1 ]] \
+  && ok "blocked seam: EGRESS_BLOCKED_PER_HOST_LIMIT=1 caps each host to 1 line" \
+  || fail "blocked seam: EGRESS_BLOCKED_PER_HOST_LIMIT=1 caps each host to 1 line (play=$cap1_play_cnt, gamma=$cap1_gamma_cnt)"
+
+lim2_out="$(EGRESS_BLOCKED_LOG_FILE="$DEDUPE_LOG" "$SCRIPT" blocked 2 2>&1)"
+lim2_lines="$(awk '/^=== Recent Blocked Requests/{flag=1; next} flag && !/^\(capped/' <<<"$lim2_out" | grep -c . || true)"
+[[ "$lim2_lines" -eq 2 ]] \
+  && ok "blocked seam: total limit (blocked 2) emits at most 2 recent lines" \
+  || fail "blocked seam: total limit (blocked 2) emits at most 2 recent lines (got $lim2_lines)"
+
+ALLOW_ONLY_LOG="$TMP_BLOCKED/allow-only.log"
+printf '%s\n' "1700000001.000      1 172.20.0.2 TCP_TUNNEL/200 1234 CONNECT ok.example.com:443 - HIER_DIRECT/93.184.216.34 -" > "$ALLOW_ONLY_LOG"
+empty_out="$(EGRESS_BLOCKED_LOG_FILE="$ALLOW_ONLY_LOG" "$SCRIPT" blocked 30 2>&1)"
+rc=$?
+[[ "$rc" -eq 0 ]] && grep -Fq 'No blocked requests recorded' <<<"$empty_out" \
+  && ok "blocked seam: allow-only log reports no blocked requests and exits 0" \
+  || fail "blocked seam: allow-only log reports no blocked requests and exits 0 (rc=$rc, out='$empty_out')"
+
+EGRESS_BLOCKED_LOG_FILE="$DEDUPE_LOG" EGRESS_BLOCKED_PER_HOST_LIMIT=0 "$SCRIPT" blocked >/dev/null 2>&1 \
+  && fail "blocked validation: rejects EGRESS_BLOCKED_PER_HOST_LIMIT=0" \
+  || ok "blocked validation: rejects EGRESS_BLOCKED_PER_HOST_LIMIT=0"
+EGRESS_BLOCKED_LOG_FILE="$DEDUPE_LOG" EGRESS_BLOCKED_NOW=abc "$SCRIPT" blocked >/dev/null 2>&1 \
+  && fail "blocked validation: rejects non-numeric EGRESS_BLOCKED_NOW" \
+  || ok "blocked validation: rejects non-numeric EGRESS_BLOCKED_NOW"
+EGRESS_BLOCKED_LOG_FILE="$TMP_BLOCKED/does-not-exist.log" "$SCRIPT" blocked >/dev/null 2>&1 \
+  && fail "blocked validation: rejects missing EGRESS_BLOCKED_LOG_FILE" \
+  || ok "blocked validation: rejects missing EGRESS_BLOCKED_LOG_FILE"
+
+# 4. scripts/egress-log-rotate.sh hermetic tests (no cron, no sparse files, no lost fd)
+ROTATE_SCRIPT="$REPO_ROOT/scripts/egress-log-rotate.sh"
+ROT_LOG="$TMP_BLOCKED/access.log"
+ROT_MARKER="$TMP_BLOCKED/reopen.marker"
+inode_of() { stat -c%i "$1" 2>/dev/null || stat -f%i "$1"; }
+size_of() { stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || wc -c < "$1" | tr -d '[:space:]'; }
+
+# Missing log exits 0 without invoking rotate command
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=100 \
+  EGRESS_SQUID_ROTATE_CMD="touch '$ROT_MARKER'" \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1
+rc=$?
+[[ "$rc" -eq 0 && ! -e "$ROT_MARKER" ]] \
+  && ok "log rotate: missing log exits 0 without invoking rotate command" \
+  || fail "log rotate: missing log exits 0 without invoking rotate command (rc=$rc)"
+
+# Below cap does not rotate
+printf 'small line\n' > "$ROT_LOG"
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=100 \
+  EGRESS_SQUID_ROTATE_CMD="touch '$ROT_MARKER'" \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1
+rc=$?
+[[ "$rc" -eq 0 && ! -e "${ROT_LOG}.1" && ! -e "$ROT_MARKER" ]] \
+  && ok "log rotate: file below max bytes is not rotated" \
+  || fail "log rotate: file below max bytes is not rotated (rc=$rc)"
+
+# At/above cap with open writer fd simulating Squid: atomic rename + reopen, no sparse hole
+rm -f "$ROT_LOG" "$ROT_MARKER"
+exec 9>>"$ROT_LOG"
+pre_content="$(printf 'PRE-ROTATION-%0100d\n' 1)"
+printf '%s\n' "$pre_content" >&9
+old_inode="$(inode_of "$ROT_LOG")"
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=100 \
+  EGRESS_SQUID_ROTATE_CMD="touch '$ROT_MARKER'" \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1
+rc=$?
+# Simulate Squid closing old fd and reopening access.log on SIGUSR1
+exec 9>&-
+exec 9>>"$ROT_LOG"
+post_content="POST-ROTATION-LINE"
+printf '%s\n' "$post_content" >&9
+exec 9>&-
+new_inode="$(inode_of "$ROT_LOG")"
+nul_count="$(tr -cd '\000' < "$ROT_LOG" | wc -c | tr -d '[:space:]')"
+expected_post_size=$(( ${#post_content} + 1 ))
+actual_post_size="$(size_of "$ROT_LOG")"
+
+[[ "$rc" -eq 0 && -f "$ROT_MARKER" && -f "${ROT_LOG}.1" ]] \
+  && grep -Fq "$pre_content" "${ROT_LOG}.1" \
+  && [[ "$old_inode" != "$new_inode" ]] \
+  && [[ "$nul_count" -eq 0 && "$actual_post_size" -eq "$expected_post_size" ]] \
+  && grep -qx "$post_content" "$ROT_LOG" \
+  && ok "log rotate: rotates >= cap atomically, reopens new inode, zero sparse NUL bytes" \
+  || fail "log rotate: rotates >= cap atomically, reopens new inode, zero sparse NUL bytes (rc=$rc, old=$old_inode, new=$new_inode, nul=$nul_count, size=$actual_post_size/$expected_post_size)"
+
+# Second rotation overwrites .1 so rolling window remains <= 2 segments
+rm -f "$ROT_MARKER"
+second_content="$(printf 'SECOND-SEGMENT-%0100d' 2)"
+printf '%s\n' "$second_content" > "$ROT_LOG"
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=100 \
+  EGRESS_SQUID_ROTATE_CMD="touch '$ROT_MARKER'" \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1
+rc=$?
+[[ "$rc" -eq 0 && -f "$ROT_MARKER" && -f "${ROT_LOG}.1" ]] \
+  && grep -Fq "$second_content" "${ROT_LOG}.1" \
+  && ! grep -Fq "$pre_content" "${ROT_LOG}.1" \
+  && [[ ! -e "${ROT_LOG}.2" ]] \
+  && ok "log rotate: second rotation overwrites .1 (no unbounded backups)" \
+  || fail "log rotate: second rotation overwrites .1 (no unbounded backups)"
+
+# Failing rotate command restores access.log from .1 and exits non-zero
+printf 'RESTORE-ME-%0100d\n' 3 > "$ROT_LOG"
+rm -f "${ROT_LOG}.1"
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=100 \
+  EGRESS_SQUID_ROTATE_CMD="exit 1" \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1
+rc=$?
+[[ "$rc" -ne 0 && -f "$ROT_LOG" && ! -e "${ROT_LOG}.1" ]] \
+  && grep -Fq 'RESTORE-ME-' "$ROT_LOG" \
+  && ok "log rotate: failed rotate command restores access.log from .1 and exits non-zero" \
+  || fail "log rotate: failed rotate command restores access.log from .1 and exits non-zero (rc=$rc)"
+
+# Invalid max bytes fails fast
+EGRESS_ACCESS_LOG_PATH="$ROT_LOG" EGRESS_ACCESS_LOG_MAX_BYTES=0 \
+  "$ROTATE_SCRIPT" --once >/dev/null 2>&1 \
+  && fail "log rotate: rejects EGRESS_ACCESS_LOG_MAX_BYTES=0" \
+  || ok "log rotate: rejects EGRESS_ACCESS_LOG_MAX_BYTES=0"
+
+rm -rf "$TMP_BLOCKED"
+
 echo ""
 echo "passed=$PASS failed=$FAIL"
 [[ "$FAIL" -eq 0 ]]

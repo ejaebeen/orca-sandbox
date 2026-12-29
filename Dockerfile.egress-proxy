@@ -13,8 +13,9 @@ COPY config/squid.conf /etc/squid/squid.conf
 COPY config/ollama-proxy.conf /etc/nginx/ollama-proxy.conf
 COPY config/itsaplan-proxy.conf /etc/nginx/itsaplan-proxy.conf
 COPY scripts/egress-reload.sh /usr/local/bin/egress-reload.sh
+COPY scripts/egress-log-rotate.sh /usr/local/bin/egress-log-rotate.sh
 COPY scripts/egress-entrypoint.sh /usr/local/bin/egress-entrypoint.sh
-RUN chmod 755 /usr/local/bin/egress-reload.sh /usr/local/bin/egress-entrypoint.sh
+RUN chmod 755 /usr/local/bin/egress-reload.sh /usr/local/bin/egress-log-rotate.sh /usr/local/bin/egress-entrypoint.sh
 
 USER squid
 
